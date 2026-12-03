@@ -453,3 +453,117 @@ test('with retries to spend, an edit of Claude\'s that makes room is still what 
   expect((done.messages ?? []).map(m => m.handle ?? `${m.role}: ${m.text}`)).toEqual(['h1', 'user: [context note]\ngrep done: parser.py:142 splits on commas inside quotes.', 'h4', 'h5'])
   expect(seen.compactions).toEqual([])
 })
+
+/** A conversation that has filled its window: three files read whole. */
+function full(seen: ReturnType<typeof host>) {
+  const big = (name: string) => `${name}: ${'x'.repeat(160_000)}`
+  seen.transcript.splice(0, seen.transcript.length,
+    user('Read a.txt, b.txt and c.txt and tell me what they have in common.', 'h1'),
+    calls('t1', { command: 'cat a.txt' }, 'h2'), result('t1', big('a'), 'h3'),
+    calls('t2', { command: 'cat b.txt' }, 'h4'), result('t2', big('b'), 'h5'),
+    calls('t3', { command: 'cat c.txt' }, 'h6'), result('t3', big('c'), 'h7'),
+  )
+  seen.usage.tokens = 199_000
+}
+
+test("the original's final turn, where a project asks for it: one more request with a notice and nothing removed, and then the engine's summary", async ($, on) => {
+  const seen = host(on, { finalTurn: true })
+  full(seen)
+  await begin($, seen)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await seen.settle()
+  const compact = async () => (await $.session.compact({ trigger: 'auto', messages: seen.transcript } as never)).messages ?? []
+
+  // The window fills with nothing of Claude's waiting and no retry to spend.
+  // The engine's compaction is answered with every message kept and one
+  // added: the notice. The engine then sends one more request — in which
+  // Claude can still edit its context, as the original's model can still get
+  // back under its budget.
+  const granted = await compact()
+  expect(seen.compactions).toEqual([])
+  expect(granted.map(m => m.handle ?? 'written')).toEqual(['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'h7', 'written'])
+  // The notice opens as the original's does, and then says what is true
+  // here: nothing ends — the engine summarizes.
+  expect(granted.at(-1)?.text).toBe(
+    '[context note]\n[SYSTEM NOTICE] You have reached your context budget (199000/200000 tokens). This is your last request before Claude Code summarizes the whole conversation itself. ' +
+      'If there is anything in it you would keep in your own words, edit your context now — replace what is stale with notes that keep what you need — because once it is summarized, what is kept is not yours to choose.',
+  )
+  expect((await card($)).some(t => /^At \d\d:\d\d the window filled with no edit of Claude's to make room: it was given one last request to put its context in order before the engine summarizes\.$/.test(t))).toBe(true)
+
+  // Still full at the next request: the final turn has been taken. The
+  // original stops there; here the engine summarizes.
+  expect((await compact()).map(m => m.text)).toEqual(['Summary written by the engine.'])
+  expect(seen.compactions).toEqual([{ trigger: 'auto', messages: 7 }])
+
+  // Back under the limit, the final turn is there to be granted again.
+  seen.usage.tokens = 100_000
+  await $.turn.complete(END)
+  await seen.settle()
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  seen.usage.tokens = 199_000
+  seen.compactions.length = 0
+  expect((await compact()).length).toBe(8)
+  expect(seen.compactions).toEqual([])
+})
+
+test('retries first, then the final turn, then the summary: the original\'s order', async ($, on) => {
+  const seen = host(on, { retryOnLimit: 1, finalTurn: true })
+  full(seen)
+  await begin($, seen)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await seen.settle()
+  const compact = async () => (await $.session.compact({ trigger: 'auto', messages: seen.transcript } as never)).messages ?? []
+  expect((await compact())[1]?.text).toContain('CONTEXT LIMIT HIT (retry 1/1)')
+  expect((await compact()).at(-1)?.text).toContain('[SYSTEM NOTICE] You have reached your context budget')
+  expect(seen.compactions).toEqual([])
+  expect((await compact()).map(m => m.text)).toEqual(['Summary written by the engine.'])
+})
+
+test('a project that asks for neither gets the engine\'s summary at the limit, as before', async ($, on) => {
+  const seen = host(on)
+  full(seen)
+  await begin($, seen)
+  const done = await $.session.compact({ trigger: 'auto', messages: seen.transcript } as never)
+  expect((done.messages ?? []).map(m => m.text)).toEqual(['Summary written by the engine.'])
+})
+
+test('a roll-back is measured against a window that is full, even when the last reading of it was taken before several tools answered at once', async ($, on) => {
+  const seen = host(on, { retryOnLimit: 1 })
+  full(seen)
+  // A million-token window the engine compacts at 180k — and a reading from
+  // before the last results came in, which says 130k.
+  seen.usage.window = 1_000_000
+  seen.auto.threshold = 180_000
+  seen.usage.tokens = 130_000
+  await begin($, seen)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await seen.settle()
+  const done = (await $.session.compact({ trigger: 'auto', messages: seen.transcript } as never)).messages ?? []
+  // By the stale reading there would be room and nothing to roll back; the
+  // engine is compacting, so there is not, and the newest turn goes.
+  expect(done.map(m => m.handle ?? 'written')).toEqual(['h1', 'written', 'h2', 'h3', 'h4', 'h5'])
+  expect(done[1]?.text).toContain('Your context crossed the 180000-token limit, so your 2 most recent turn(s) were ROLLED BACK')
+  expect(seen.compactions).toEqual([])
+})
+
+test('a roll-back never cuts through one message\'s several calls: if one result goes, the message and all its results go', async ($, on) => {
+  const seen = host(on, { retryOnLimit: 1 })
+  const big = (name: string) => `${name}: ${'x'.repeat(120_000)}`
+  // One reply that ran three commands at once, each answered in a message of its own.
+  seen.transcript.splice(0, seen.transcript.length,
+    user('Read a.txt, then b.txt, c.txt and d.txt together.', 'h1'),
+    calls('t1', { command: 'cat a.txt' }, 'h2'), result('t1', big('a'), 'h3'),
+    { role: 'assistant', text: '', toolUses: [{ tool_use_id: 't2', tool: 'Bash', input: { command: 'cat b.txt' } }, { tool_use_id: 't3', tool: 'Bash', input: { command: 'cat c.txt' } }, { tool_use_id: 't4', tool: 'Bash', input: { command: 'cat d.txt' } }], handle: 'h4' },
+    result('t2', big('b'), 'h5'), result('t3', big('c'), 'h6'), result('t4', big('d'), 'h7'),
+  )
+  seen.usage.tokens = 199_000
+  await begin($, seen)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await seen.settle()
+  const done = (await $.session.compact({ trigger: 'auto', messages: seen.transcript } as never)).messages ?? []
+  // Room is made by dropping one result — and so the two beside it and the
+  // message that asked for all three go as well. What is left is whole.
+  expect(done.map(m => m.handle ?? 'written')).toEqual(['h1', 'written', 'h2', 'h3'])
+  expect(done[1]?.text).toContain('so your 4 most recent turn(s) were ROLLED BACK')
+  expect(done[1]?.text?.endsWith('  - cat b.txt\n  - cat c.txt\n  - cat d.txt')).toBe(true)
+})

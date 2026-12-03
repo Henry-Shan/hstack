@@ -130,20 +130,30 @@ And the session does not end at the limit: the three sentences that say
 it does are fields in the port, filled here with what is true — the
 engine summarizes.
 
-**At the limit: the original's roll-back, where asked for; never its final
-turn.** The original's harness has two answers to a full context. With
-retries to spend it rolls the newest turns back until there is room to
+**At the limit: the original's roll-back and its final turn, where asked
+for.** The original's harness has an order of answers to a full context.
+With retries to spend it rolls the newest turns back until there is room to
 compact in, pins a ledger of the commands whose output overflowed, and
-demands a compaction. That can be done truthfully here, at the one place
-a transcript can be replaced mid-turn — as the answer to the engine's own
-compaction — so a project that sets `retryOnLimit` gets it, with the
-original's controller deciding how far back to go and writing the notice.
-It is off by default: it throws away work the model has just done, where
-the engine's summary keeps a trace of it. Without retries the original
-grants one final turn and ends the session, to be graded. Nothing ends
-here and nothing is graded, and a notice saying so would be a lie told to
-the model; that part is ported, held to the original's answers, and
-deliberately never used. With the retries spent, the engine summarizes.
+demands a compaction. With none left it grants one final turn — a notice,
+and one more request over the budget, in which the model can still get back
+under — and then ends the session, to be graded. The first two can be
+done truthfully here, at the one place a transcript can be replaced
+mid-turn: as the answer to the engine's own compaction. A roll-back is
+that compaction answered with the newest turns gone and the notice
+pinned; a final turn is it answered with nothing removed and the notice
+added, which was tried first, to be sure the engine then sends a request
+and does not simply ask again. The third cannot: nothing ends here and
+nothing is graded. So where the original stops, the engine summarizes,
+and the final notice — whose opening is the original's — goes on to say
+that, not that a session is ending. Both are off unless a project sets
+`retryOnLimit` or `finalTurn`: a roll-back throws away work the model has
+just done, where a summary keeps a trace of it. Two things the live runs
+changed. A roll-back is measured against a window known to be full, not
+against the last reading of it, which is too low when several tools have
+just answered at once. And it never cuts through one message's several
+calls: the original's model makes one call a turn, Claude makes several,
+and a run that kept three results of four had the engine make up the
+fourth as a tool error.
 
 **The budget is where the engine would compact by itself.** The original
 counts down to the point its session ends. The point that is real in
@@ -154,7 +164,7 @@ while the engine compacted at a hundred thousand, and the readout said
 
 ## Verified, and how
 
-- 161 engine tests (one of them the viewer's page in a real browser), 75
+- 161 engine tests (one of them the viewer's page in a real browser), 80
   pane tests — 12 of them the port against the original — and 9 fixture
   tests in a real browser: all of hstack's own checks, run with
   `hstack check --all`
@@ -293,6 +303,26 @@ while the engine compacted at a hundred thousand, and the readout said
   retry left the engine wrote its own summary, twenty seconds of it. The
   ledger named the command, `cat part2.txt`, and Claude quoted the notice
   back when asked what it had been told
+- a roll-back with Claude left to follow the notice, live, with early
+  nudges turned off so that the limit was reached with no edit waiting:
+  four commands run at once filled the window; the transcript came back
+  with all of them gone — `your 8 most recent turn(s) were ROLLED BACK …
+  You are now at ~71983/94952 tokens`, the ledger naming the three
+  commands — and Claude's next two commands were `hstack ctx list` and
+  `hstack ctx collapse 2-6` with a note keeping what the earlier outputs
+  had said and that `part4.txt` was "not yet read successfully (its output
+  blew context earlier)". It then ran the four again, the window filled
+  again, and this time its own edit stood in and it answered
+- the final turn, live, in a project with `"finalTurn": true` and no
+  retries: the same four commands filled the window; the transcript came
+  back with nothing removed and `[SYSTEM NOTICE] You have reached your
+  context budget (97000/97000 tokens). This is your last request before
+  Claude Code summarizes the whole conversation itself …` at its end;
+  Claude used that request to answer the question, without editing its
+  context. At the next prompt, still over, the engine wrote its own
+  summary — fifteen seconds, 126k to 58k — and the card read "it was given
+  one last request to put its context in order before the engine
+  summarizes"
 - two collapses in one command, live: `hstack ctx collapse 9-10 <<'NOTE' …
   NOTE` and `hstack ctx collapse 1-2 <<'NOTE' … NOTE` on consecutive lines of
   one Bash call ran with no permission prompt — none was raised in any of
@@ -315,12 +345,14 @@ while the engine compacted at a hundred thousand, and the readout said
   was not measured, only that what it chooses is what it then reads
 - a session's first turn: until the engine has reported where it compacts,
   the budget is the model's whole window, and the first status line says so
-- the original's final turn: ported and held to its answers, and never
-  used — see the decision above. It cannot be run here without telling a
-  model its session is ending when it is not
-- a roll-back with a model left to follow the notice: in the live run it
-  had been told to ignore it, so what was seen is the mechanism, not
-  whether a model condenses when told its turns are gone
+- the original's `stop` as the original means it — the session ended and
+  the work graded. It has no counterpart here; what happens in its place,
+  the engine's summary, is what was run
+- a final turn in which Claude edits its context and so gets back under:
+  the path is tested, and in the live run Claude spent the request on
+  answering instead
+- whether a model condenses when told its turns are gone, beyond one run:
+  it did, once
 - the viewer's screens while a journey is still running: they arrive when it
   ends, since the film is handed over as an attachment
 - a save refused because the file changed underneath, or because it would

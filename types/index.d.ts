@@ -94,7 +94,7 @@ export type HstackProject = {
    */
   verify: 'optional' | 'required' | 'off'
   /** What the project says about live context: a budget, where to remind, and the gate. */
-  context?: { budget?: number; reminders?: number[]; gate?: 'fit' | 'shrink'; retryOnLimit?: number }
+  context?: { budget?: number; reminders?: number[]; gate?: 'fit' | 'shrink'; retryOnLimit?: number; finalTurn?: boolean }
 }
 
 /** Which stages Claude has actually used, and when. */
@@ -184,7 +184,7 @@ export type HstackContext = {
   /** The commands whose turns were rolled back at the limit, newest last: the original's ledger. */
   rolledBack?: string[]
   /** The last time the limit was reached with nothing of Claude's waiting, and a roll-back was the answer. */
-  limit?: { at: number; dropped: number; retry: number; of: number }
+  limit?: { at: number; dropped: number; retry: number; of: number; isFinal?: true }
   /** What the ported context environment has counted: edits applied, real ones, ones that grew, ones refused. */
   env?: { tokensAtLastEdit: number; turnsSinceEdit: number; nCtxSyncs: number; nCtxSyncsReal: number; nCtxGrew: number; nCtxRejected: number }
   /** The original's status line, as last written for `hstack ctx status`. */

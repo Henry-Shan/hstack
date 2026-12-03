@@ -891,7 +891,7 @@ async function sizing($: Engine): Promise<{ policy: Policy; size: Size }> {
   // the end of the session is in the original's — and the whole window only
   // where the engine never does.
   const limit = used?.threshold ?? used?.window
-  return { policy: facts?.context ?? {}, size: { ...(used?.tokens !== undefined ? { tokens: used.tokens } : {}), ...(limit !== undefined ? { window: limit } : {}) } }
+  return { policy: facts?.context ?? {}, size: { ...(used?.tokens !== undefined ? { tokens: used.tokens } : {}), ...(limit !== undefined ? { window: limit } : {}), ...(used?.threshold !== undefined ? { threshold: used.threshold } : {}) } }
 }
 
 /** Is live context on, in a session hstack is on in? */
@@ -1681,7 +1681,9 @@ export const register: Register = on => {
           )}
           {held.isOn && held.limit !== undefined && (
             <Text color="warning" wrap="wrap">
-              {`At ${new Date(held.limit.at).toTimeString().slice(0, 5)} the window filled with no edit of Claude's to make room: its ${count(held.limit.dropped, 'newest turn')} ${held.limit.dropped === 1 ? 'was' : 'were'} rolled back (retry ${held.limit.retry} of ${held.limit.of}) and it was told to condense.`}
+              {held.limit.isFinal === true
+                ? `At ${new Date(held.limit.at).toTimeString().slice(0, 5)} the window filled with no edit of Claude's to make room: it was given one last request to put its context in order before the engine summarizes.`
+                : `At ${new Date(held.limit.at).toTimeString().slice(0, 5)} the window filled with no edit of Claude's to make room: its ${count(held.limit.dropped, 'newest turn')} ${held.limit.dropped === 1 ? 'was' : 'were'} rolled back (retry ${held.limit.retry} of ${held.limit.of}) and it was told to condense.`}
             </Text>
           )}
           {held.isOn && task !== undefined && quiet(`${' '.repeat(wide)}   ${'task'.padEnd(11)} ${short(task.tokens).padStart(5)}  ${task.says}`)}

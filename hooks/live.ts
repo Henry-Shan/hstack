@@ -48,9 +48,15 @@ const OFF: HstackContext = { isOn: false, applied: 0 }
 export const context = atom({ plugin: 'hstack', key: 'context' } as const, OFF, { shape: 'context-2' })
 
 /** What a project may say about it, in `.hstack.json` under `context`. */
-export type Policy = { budget?: number; reminders?: readonly number[]; gate?: 'fit' | 'shrink'; retryOnLimit?: number }
+export type Policy = { budget?: number; reminders?: readonly number[]; gate?: 'fit' | 'shrink'; retryOnLimit?: number; finalTurn?: boolean }
 /** How full the window is, by the engine's own count. */
-export type Size = { tokens?: number; window?: number }
+export type Size = {
+  tokens?: number
+  /** What the budget defaults to: where the engine compacts by itself, or the whole window where it never does. */
+  window?: number
+  /** Where the engine compacts by itself, when it has said. */
+  threshold?: number
+}
 
 /** The original's defaults: nudges at a quarter, a half and three quarters of the budget. */
 export const NUDGE_RATIOS = [0.25, 0.5, 0.75] as const
@@ -94,6 +100,12 @@ function harness(state: HstackContext, policy: Policy, size: Size, protect: numb
   // summarizes. The two sentences that say what happens are this host's.
   budget.overflowConsequence = 'if you cross the limit Claude Code summarizes the whole conversation itself, and what you would have kept is its to choose'
   budget.persistentConsequence = 'If you cross the limit Claude Code summarizes the whole conversation itself, and what you would have kept is its to choose.'
+  // The original's final turn is the last before its session ends. Here it
+  // is the last before the engine summarizes — and what it is for is the
+  // same: one request in which the model can still put things in order.
+  budget.finalWords =
+    'This is your last request before Claude Code summarizes the whole conversation itself. If there is anything in it you would keep in your own words, ' +
+    'edit your context now — replace what is stale with notes that keep what you need — because once it is summarized, what is kept is not yours to choose.'
   budget.restore(state.budget)
   const path = state.path ?? ''
   const env = new ContextEnv({ budget, ctxDir: dirOf(path), ctxFile: path, protect, allowEditGrowth: resolveAllowEditGrowth(policy.gate ?? null, null), contextBudgetTokens: budgetTokens })
@@ -252,7 +264,15 @@ export async function after($: Engine, call: { command: string; returnCode: numb
       // session. Nothing ends here: the model is urged, as it is just below.
       const nudge = decision.action === 'final_turn' || decision.action === 'stop' ? budget.persistentNudgeMessage(whole, 1) : typeof decision.messages[0]?.content === 'string' ? (decision.messages[0].content as string) : null
       if (nudge !== null) said.push(nudge)
-      await update($, context, s => ({ ...s, budget: budget.state() }))
+      // The final turn and the retries are the limit's to spend, not this
+      // check's: what it leaves behind is the tiers it has spoken of. Back
+      // under the limit, the final turn is there to be granted again, as in
+      // the original.
+      const kept = budget.state()
+      await update($, context, s => ({
+        ...s,
+        budget: { ...kept, isFinalized: whole > budget.strictTarget ? s.budget?.isFinalized === true : false, nRetryOnLimit: s.budget?.nRetryOnLimit ?? 0, nTurnsRolledBack: s.budget?.nTurnsRolledBack ?? 0, consecRollbacks: kept.consecRollbacks },
+      }))
     } else if (came !== null) said.push(came.also.length > 0 ? `${came.note}\n[hstack: ${came.also.join('; ')}.]` : came.note)
     return said
   })
@@ -338,9 +358,9 @@ export async function answer($: Engine, e: SessionCompactInput, next: (e: Sessio
     // …and at the engine's threshold, where the project asks for it, the
     // original's answer to a full context: roll the newest turns back and
     // demand a compaction, while retries remain.
-    if ((policy.retryOnLimit ?? 0) > 0) {
-      const rolled = await rollBack($, state, held, rows, items ?? project(undefined, rows) ?? [], policy, size)
-      if (rolled !== null) return rolled
+    if ((policy.retryOnLimit ?? 0) > 0 || policy.finalTurn === true) {
+      const answered = await atLimit($, state, held, rows, items ?? project(undefined, rows) ?? [], policy, size)
+      if (answered !== null) return answered
     }
     // Otherwise the engine's compaction goes ahead as it would.
     const done = await next(e)
@@ -361,28 +381,72 @@ const LEDGER = /^\[context note\]\n\[SYSTEM NOTICE — CONTEXT LIMIT HIT/
 
 /**
  * The window is full mid-turn and no edit of the reader's makes room. The
- * original's harness, with retries to spend, does not end the run there: it
- * rolls the newest turns back off the context until there is room to compact
- * in, and demands a compaction, leaving a ledger of the commands whose output
- * overflowed so that they are not simply run again. This is that, carried out
- * where this host allows it — as the answer to the engine's own compaction —
- * with the original's controller deciding how far back to go and writing the
- * notice. Null where there is nothing to roll back or no retry left: the
- * engine then summarizes, which is this host's end of the line where the
- * original's is one final turn and the end of the session.
+ * original's controller decides what then, as it does in its own harness:
+ *
+ *   rollback    while retries remain — the newest turns are rolled back off
+ *               the context until there is room to compact in, and a
+ *               compaction is demanded, with a ledger of the commands whose
+ *               output overflowed so that they are not simply run again;
+ *   final_turn  with none left — one more request, with a notice;
+ *   stop        after that — the original ends its session there. This host
+ *               has no such end: the engine summarizes, which is null here.
+ *
+ * Each is carried out where this host allows it, as the answer to the
+ * engine's own compaction, and only where the project has asked for it.
  */
-async function rollBack($: Engine, state: HstackContext, held: readonly SessionMessage[], rows: Row[], items: Item[], policy: Policy, size: Size): Promise<SessionCompactResult | null> {
+async function atLimit($: Engine, state: HstackContext, held: readonly SessionMessage[], rows: Row[], items: Item[], policy: Policy, size: Size): Promise<SessionCompactResult | null> {
   const doc = show(items, rows)
   const { budget } = harness(state, policy, size, doc.protect, policy.retryOnLimit ?? 0)
   if (!budget.enabled) return null
   const local = countTokens(doc.messages)[0]
+  // At its own threshold the engine is at least that full, whatever was last
+  // read: a reading taken before several tools answered at once is too low,
+  // and a roll-back measured by it would find room that is not there.
+  const whole = Math.max(size.tokens ?? 0, size.threshold ?? 0, budget.strictTarget + 1)
   // What fills the window besides the conversation: the system prompt, the tools.
-  const outside = size.tokens !== undefined ? Math.max(0, size.tokens - local) : 0
-  // At its own threshold the engine is over the limit, whatever was last read.
-  const decision = budget.evaluate(doc.messages, Math.max(local + outside, budget.strictTarget + 1))
+  const outside = Math.max(0, whole - local)
+  const decision = budget.evaluate(doc.messages, whole)
+  if (decision.action === 'final_turn' && policy.finalTurn === true) {
+    // No retry left, and the final turn not yet taken. The original appends
+    // its notice and lets the model act once more, over its budget; it can
+    // rescue itself by getting back under on that turn. Here that is the
+    // engine's compaction answered with nothing removed and the notice
+    // added: the engine sends one more request, and at the next it is asked
+    // again — where an edit made in between stands in, and otherwise it
+    // summarizes. Tried, to be sure the engine does not simply ask again at once.
+    const notice = typeof decision.messages[0]?.content === 'string' ? (decision.messages[0].content as string) : budget.finalMessage(whole)
+    shown = undefined
+    const at = await $.clock.now()
+    await update($, context, s => ({ ...s, budget: budget.state(), limit: { at, dropped: 0, retry: budget.nRetryOnLimit, of: policy.retryOnLimit ?? 0, isFinal: true as const } }))
+    return { messages: [...held, { role: 'user' as const, text: `[context note]\n${notice}`, toolUses: [] }], tokensBefore: local, tokensAfter: local }
+  }
   if (decision.action !== 'rollback') return null
   const kept = [...doc.messages]
   const [dropped] = budget.rollbackToMargin(kept, doc.protect, budget.rollbackMargin() + outside)
+  // The original's model makes one call a turn, so a result and its call
+  // are one pair and go together. Claude makes several calls in one message:
+  // if any of their results has gone, the message and all its results go —
+  // found live, where three of four results were kept and the engine made up
+  // the fourth as a tool error.
+  const rowAt = (m: number): Row | undefined => {
+    const item = doc.items[doc.of[m] ?? -1]
+    return item !== undefined && 'row' in item ? rows[item.row] : undefined
+  }
+  for (let a = kept.length - 1; a >= doc.protect; a -= 1) {
+    const calls = rowAt(a)?.toolUses ?? []
+    if (calls.length === 0) continue
+    const answered = new Set<string>()
+    for (let m = a + 1; m < kept.length; m += 1) for (const r of rowAt(m)?.toolResults ?? []) answered.add(r.tool_use_id)
+    if (!calls.every(use => answered.has(use.tool_use_id))) {
+      while (kept.length > a) {
+        const gone = kept.pop()
+        if (gone !== undefined) dropped.unshift(gone)
+        budget.nTurnsRolledBack += 1
+      }
+    }
+    // Only the newest exchange can have been cut through.
+    break
+  }
   // A transcript the engine is to carry on from must end on something to
   // answer: an assistant's closing words with nothing after them go too.
   for (let last = kept.at(-1); kept.length > doc.protect && last !== undefined && last.role === 'assistant'; last = kept.at(-1)) {

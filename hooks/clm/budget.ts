@@ -8,10 +8,11 @@
 // the constructor takes one object of named settings; `CLM_TOK_RATIO` is the
 // `calibrate` setting, there being no environment to read; `evaluate` takes an
 // optional count for a host that is told the real size of its prompt;
-// `persistentConsequence` holds the last sentence of the urgent nudge, which
-// the original writes inline, so that a host whose session does not end at the
-// limit can say what does happen; `state()` and `restore()` carry the fired
-// tiers across a reload of the module.
+// `persistentConsequence` holds the last sentence of the urgent nudge and
+// `finalWords` the body of the final-turn notice, both of which the original
+// writes inline, so that a host whose session does not end at the limit can
+// say what does happen; `state()` and `restore()` carry what the controller
+// remembers across a reload of the module.
 
 import { strip } from './context_string'
 import type { Message } from './context_string'
@@ -92,6 +93,12 @@ export class BudgetController {
   overflowConsequence = 'if you cross the limit you get one final turn and then the session ends'
   // The last sentence of the urgent nudge.
   persistentConsequence = 'If you cross the limit you get exactly one final turn and then the session ends with your work graded as-is.'
+  // What the final-turn notice says after naming the budget.
+  finalWords =
+    'This is your FINAL turn: make sure your solution is complete and in ' +
+    'place — write any required output/answer to the location the task specifies (or ' +
+    'run your submit command) — because after this turn the session ends and your ' +
+    'work is evaluated as-is.'
   private nudged = new Set<number>() // tiers already fired (re-arm on compaction)
   private isFinalized = false // granted the one final turn on overflow
   nNudges = 0
@@ -316,13 +323,7 @@ export class BudgetController {
   }
 
   finalMessage(tokens: number): string {
-    return (
-      `[SYSTEM NOTICE] You have reached your context budget (${tokens}/${this.budget} ` +
-      'tokens). This is your FINAL turn: make sure your solution is complete and in ' +
-      'place — write any required output/answer to the location the task specifies (or ' +
-      'run your submit command) — because after this turn the session ends and your ' +
-      'work is evaluated as-is.'
-    )
+    return `[SYSTEM NOTICE] You have reached your context budget (${tokens}/${this.budget} tokens). ${this.finalWords}`
   }
 
   persistentNudgeMessage(tokens: number, ratio?: number | null): string {

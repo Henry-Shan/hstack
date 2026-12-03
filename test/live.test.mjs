@@ -164,4 +164,7 @@ test('a project may set the budget, where to remind, and the gate; what it says 
   assert.deepEqual(contextPolicy({ context: { retryOnLimit: 3 } }), { retryOnLimit: 3 });
   assert.deepEqual(contextPolicy({ context: { retryOnLimit: -1 } }), {});
   assert.deepEqual(contextPolicy({ context: { retryOnLimit: 2.5 } }), {});
+  // The original's final turn is asked for by name, and by nothing that only looks like yes.
+  assert.deepEqual(contextPolicy({ context: { finalTurn: true } }), { finalTurn: true });
+  assert.deepEqual(contextPolicy({ context: { finalTurn: 'yes' } }), {});
 });

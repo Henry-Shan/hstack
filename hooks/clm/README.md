@@ -29,10 +29,11 @@ at the context limit can say what happens instead.
 port against outputs produced by running the original Python on the same
 inputs (`hooks/clm/parity.fixture.ts`, made by `test/clm-parity-gen.py`).
 
-Of the budget controller, hstack uses the nudges always and the roll-back
-where a project sets `retryOnLimit`. The final turn — one more turn, then the
-session ends and the work is graded — is ported and checked against the
-original but never used: a Claude Code session does not end at the limit.
+Of the budget controller, hstack uses the nudges always, and the roll-back
+and the final turn where a project sets `retryOnLimit` or `finalTurn`. Where
+the original then ends its session, to be graded, Claude Code's engine
+summarizes: a session does not end at the limit, and the final notice says
+so.
 
 What is hstack's and not the paper's is outside this directory: `../context.ts`
 and `../live.ts` fit this to Claude Code — which messages stay the engine's
