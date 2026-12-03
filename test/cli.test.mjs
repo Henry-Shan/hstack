@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -10,8 +10,13 @@ import { repo, write } from './helpers.mjs';
 
 const BIN = join(dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'hstack');
 
-function hstack(cwd, args, input) {
-  const r = spawnSync(process.execPath, [BIN, ...args], { cwd, encoding: 'utf8', input: input === undefined ? '' : JSON.stringify(input) });
+// Run as a person would, outside any session — unless a test says which
+// session it is, as Claude's own shell does through CLAUDE_CODE_SESSION_ID.
+function hstack(cwd, args, input, session = '') {
+  const r = spawnSync(process.execPath, [BIN, ...args], {
+    cwd, encoding: 'utf8', input: input === undefined ? '' : JSON.stringify(input),
+    env: { ...process.env, CLAUDE_CODE_SESSION_ID: session },
+  });
   return { code: r.status, out: r.stdout, err: r.stderr };
 }
 
@@ -230,4 +235,245 @@ test('project names the instruction files in force: the person\'s own, and each 
   const r = spawnSync(process.execPath, [BIN, 'project'], { cwd: join(home, 'work/app'), encoding: 'utf8', env: { ...process.env, HOME: home } });
   const labels = JSON.parse(r.stdout).instructions.map((i) => i.label);
   assert.deepEqual(labels, ['~/.claude/CLAUDE.md', '~/AGENTS.md', 'CLAUDE.md']);
+});
+
+test('project carries the last run, and says whether the tree has changed since', () => {
+  const { root } = gated();
+  assert.equal(JSON.parse(hstack(root, ['project']).out).last, null);
+  hstack(root, ['snapshot'], hook(root));
+  write(root, { 'src/a.js': '// edited, still fine\n' });
+  hstack(root, ['gate'], hook(root));
+  let last = JSON.parse(hstack(root, ['project']).out).last;
+  assert.deepEqual([last.ok, last.isCurrent, last.checks[0].name, last.fingerprints], [true, true, 'nobad', undefined]);
+  // An edit nobody told hstack about — a shell command, a person — is seen.
+  write(root, { 'src/a.js': '// changed behind its back\n' });
+  last = JSON.parse(hstack(root, ['project']).out).last;
+  assert.equal(last.isCurrent, false);
+});
+
+// ─────────────────────────────────────── the agent's own closing step
+
+test('run by Claude, verify checks what this turn changed — and the gate then reuses it', () => {
+  const { root, runs } = gated();
+  hstack(root, ['snapshot'], hook(root));
+  // Nothing edited yet: nothing to check, and that is not a failure.
+  const idle = hstack(root, ['verify'], undefined, 's1');
+  assert.deepEqual([idle.code, idle.out.trim()], [0, '– nothing to check: no edits this turn']);
+
+  write(root, { 'src/a.js': '// BAD\n' });
+  const red = hstack(root, ['verify'], undefined, 's1');
+  assert.equal(red.code, 1);
+  assert.match(red.out, /✗ nobad/);
+  assert.match(red.out, /src\/a\.js\(1,1\): error: contains BAD/);
+  assert.equal(runs(), 1);
+
+  // Claude fixes it and checks again; then the turn ends.
+  write(root, { 'src/a.js': '// fixed\n' });
+  const green = hstack(root, ['verify'], undefined, 's1');
+  assert.deepEqual([green.code, green.out.trimEnd().split('\n').at(-1).startsWith('✓ 1 check passed')], [0, true]);
+  assert.equal(runs(), 2);
+  assert.equal(hstack(root, ['gate'], hook(root)).out, '', 'the gate has nothing to add');
+  assert.equal(runs(), 2, 'and did not run the check a third time');
+});
+
+test("Claude's own verify did not spend an attempt, and works while the gate is paused", () => {
+  const { root } = gated();
+  hstack(root, ['snapshot'], hook(root));
+  write(root, { 'src/a.js': '// BAD\n' });
+  hstack(root, ['verify'], undefined, 's1');
+  hstack(root, ['verify'], undefined, 's1');
+  const decision = JSON.parse(hstack(root, ['gate'], hook(root)).out);
+  assert.match(decision.reason, /attempt 1 of 3/, 'checking your own work is not being sent back');
+
+  hstack(root, ['pause']);
+  assert.equal(hstack(root, ['verify'], undefined, 's1').code, 1, 'paused stops the interruption, not the checking');
+  assert.equal(hstack(root, ['gate'], hook(root)).out, '');
+});
+
+test("Claude's own verify says when proof in a browser is still owed, and when it is not", () => {
+  const root = repo({
+    'package.json': { name: 'app', scripts: { lint: 'node -e "process.exit(0)"' } },
+    'playwright.config.ts': '', 'node_modules/.bin/playwright': '', '.gitignore': 'node_modules/\n',
+    'src/button.js': '1\n',
+  });
+  hstack(root, ['snapshot'], hook(root));
+  write(root, { 'src/button.js': '2\n' });
+  const owed = hstack(root, ['verify'], undefined, 's1');
+  assert.equal(owed.code, 1, 'not done yet');
+  assert.match(owed.out, /✓ 1 check passed/);
+  assert.match(owed.out, /the checks pass, but this turn changed the app and nothing has shown it working in a browser/);
+  assert.match(owed.out, /`hstack prove <journey file>`, exactly that with nothing appended/);
+
+  // The journey runs — the reporter leaves this behind — and verify is asked again.
+  const journal = join(root, '.git', 'hstack', 'journal.live.ndjson');
+  const at = new Date(Date.now() + 2000);
+  writeFileSync(journal, [
+    { j: 'begin', total: 1, at: at.toISOString() }, { j: 'test', id: 'a', title: 'the button works' },
+    { j: 'testEnd', id: 'a', status: 'passed', ms: 100 }, { j: 'end', status: 'passed', ms: 200 },
+  ].map((e) => JSON.stringify(e)).join('\n') + '\n');
+  utimesSync(journal, new Date(at.getTime() + 1000), new Date(at.getTime() + 1000));
+  const done = hstack(root, ['verify'], undefined, 's1');
+  assert.equal(done.code, 0);
+  assert.match(done.out, /proof: a journey ran after the last edit, and passed/);
+});
+
+test('outside a session, or asked for the branch, verify is what it always was', () => {
+  const { root } = gated();
+  hstack(root, ['snapshot'], hook(root));
+  write(root, { 'src/a.js': '// BAD\n' });
+  // A person at a terminal has no turn: the branch's changes are the scope.
+  assert.match(hstack(root, ['verify']).out, /✗ 1 of 1 check failed: nobad/);
+  assert.match(hstack(root, ['verify', '--branch'], undefined, 's1').out, /✗ 1 of 1 check failed: nobad/);
+});
+
+// ─────────────────────────────────────── approving its own commands, only
+
+const ask = (root, command, tool = 'Bash') => hstack(root, ['allow'], { tool_name: tool, tool_input: { command }, cwd: root, hook_event_name: 'PreToolUse' }).out.trim();
+
+test("hstack approves its own workflow commands, so the workflow does not stop to ask", () => {
+  const { root } = gated();
+  for (const command of ['hstack check', 'hstack check --all', 'hstack check --only lint,typecheck', 'hstack verify', 'hstack verify --all', 'hstack prove e2e/a.spec.ts', 'hstack status', 'hstack map build']) {
+    const answer = JSON.parse(ask(root, command));
+    assert.deepEqual([answer.hookSpecificOutput.hookEventName, answer.hookSpecificOutput.permissionDecision], ['PreToolUse', 'allow'], command);
+  }
+});
+
+test('and nothing else: a command with anything more in it gets no answer at all', () => {
+  const { root } = gated();
+  const refused = [
+    'hstack check; echo "exit=$?"', 'hstack check && rm -rf x', 'hstack check | tee log', 'hstack check > out', 'hstack check --only',
+    'hstack verify; echo "exit=$?"', 'hstack verify && rm -rf x', 'hstack verify | tee log', 'hstack verify > out',
+    'hstack verify $(whoami)', 'hstack prove `id`', 'hstack prove --config evil.js', 'hstack prove', 'hstack verify --only',
+    'hstack pause', 'hstack gate', 'npx hstack verify', 'nothstack verify', 'rm -rf x # hstack verify', 'hstack verify\nrm x', 'ls',
+  ];
+  for (const command of refused) assert.equal(ask(root, command), '', command);
+  // Silence is not a refusal: the person is asked about it as they would be anyway.
+  assert.equal(ask(root, 'hstack verify', 'Write'), '', 'only for the shell');
+});
+
+test('the approval can be switched off', () => {
+  const root = repo({ '.hstack.json': { autoApprove: false }, 'a.js': '1\n' });
+  assert.equal(ask(root, 'hstack verify'), '');
+});
+
+// ─────────────────────────────────────── the agent's proof step
+
+// A project with a stand-in for Playwright: it journals as the reporter would,
+// to wherever the reporter would, and fails when the spec it is given says so.
+function withPlaywright() {
+  const root = repo({
+    'package.json': { name: 'app', scripts: { lint: 'node -e "process.exit(0)"' } },
+    'playwright.config.ts': '', '.gitignore': 'node_modules/\n',
+    'src/button.js': '1\n', 'e2e/button.spec.ts': '// passes\n', 'e2e/broken.spec.ts': '// FAILS\n',
+    'node_modules/.bin/playwright': `#!/usr/bin/env node
+const fs = require('fs'), path = require('path'), cp = require('child_process');
+if (!String(process.env.PW_TEST_REPORTER).endsWith('pw-reporter.cjs') || process.env.CI !== undefined) process.exit(9);
+const spec = process.argv[3];
+const failed = fs.readFileSync(spec, 'utf8').includes('FAILS');
+const dir = path.join(cp.execFileSync('git', ['rev-parse', '--absolute-git-dir'], { encoding: 'utf8' }).trim(), 'hstack');
+fs.mkdirSync(dir, { recursive: true });
+const out = (e) => fs.appendFileSync(path.join(dir, 'journal.live.ndjson'), JSON.stringify(e) + '\\n');
+fs.writeFileSync(path.join(dir, 'journal.live.ndjson'), '');
+out({ j: 'begin', total: 1, at: new Date().toISOString() });
+out({ j: 'test', id: 'a', title: 'the button saves (' + spec + ' ' + process.argv.slice(4).join(' ') + ')' });
+out({ j: 'step', id: 'a', n: 1, title: 'api: POST /api/items → 201', kind: 'expect', depth: 0 });
+out({ j: 'stepEnd', id: 'a', n: 1, ms: 1, ...(failed ? { error: 'Expected: 201 · Received: 500' } : {}) });
+out({ j: 'testEnd', id: 'a', status: failed ? 'failed' : 'passed', ms: 50 });
+out({ j: 'end', status: failed ? 'failed' : 'passed', ms: 60 });
+process.exit(failed ? 1 : 0);
+`,
+  });
+  chmodSync(join(root, 'node_modules/.bin/playwright'), 0o755);
+  return root;
+}
+
+test('prove runs the journeys it is given, serially, with the reporter attached', () => {
+  const root = withPlaywright();
+  const r = hstack(root, ['prove', 'e2e/button.spec.ts']);
+  assert.equal(r.code, 0);
+  assert.match(r.out, /✓ the button saves \(e2e\/button\.spec\.ts --workers=1\)/);
+  assert.equal(r.out.trimEnd().split('\n').at(-1), '✓ 1 journey passed');
+});
+
+test('prove reports the step that failed, and exits 1', () => {
+  const root = withPlaywright();
+  const r = hstack(root, ['prove', 'e2e/broken.spec.ts']);
+  assert.equal(r.code, 1);
+  assert.match(r.out, /✗ api: POST \/api\/items → 201 — Expected: 201 · Received: 500/);
+  assert.equal(r.out.trimEnd().split('\n').at(-1), '✗ 1 of 1 journey failed');
+});
+
+test('prove is what satisfies the gate: verify, prove, verify again', () => {
+  const root = withPlaywright();
+  hstack(root, ['snapshot'], hook(root));
+  write(root, { 'src/button.js': '2\n' });
+  assert.match(hstack(root, ['verify'], undefined, 's1').out, /nothing has shown it working in a browser/);
+  assert.equal(hstack(root, ['prove', 'e2e/button.spec.ts']).code, 0);
+  const done = hstack(root, ['verify'], undefined, 's1');
+  assert.equal(done.code, 0);
+  assert.match(done.out, /proof: a journey ran after the last edit, and passed/);
+  assert.equal(hstack(root, ['gate'], hook(root)).out, '', 'and the turn may end');
+});
+
+test('prove refuses what is not a journey in this repository', () => {
+  const root = withPlaywright();
+  assert.deepEqual([hstack(root, ['prove', 'e2e/nope.spec.ts']).code, hstack(root, ['prove', 'e2e/nope.spec.ts']).out.trim()], [2, 'e2e/nope.spec.ts does not exist']);
+  assert.match(hstack(root, ['prove', '../outside.spec.ts']).out, /is outside this repository/);
+  const { root: plain } = gated();
+  assert.match(hstack(plain, ['prove', 'src/a.js']).out, /no Playwright suite/);
+});
+
+// ─────────────────────────────────────── one command, under both its names
+
+test('`check` is the command; `verify`, its first name, does the same thing', () => {
+  const root = repo({ 'package.json': { name: 'app', scripts: { lint: 'node -e "process.exit(0)"' } }, 'a.js': '1\n' });
+  const check = hstack(root, ['check', '--all']);
+  const verify = hstack(root, ['verify', '--all']);
+  assert.equal(check.code, 0);
+  assert.equal(verify.code, 0);
+  const rows = (out) => out.split('\n').filter((l) => /^[✓✗~–]/.test(l)).map((l) => l.replace(/\d+(\.\d+)?m?s/g, 'T'));
+  assert.deepEqual(rows(check.out), rows(verify.out));
+  assert.ok(rows(check.out).some((l) => l.includes('lint')));
+});
+
+// ─────────────────────────────────────── the screens, as a page
+
+test('`hstack view` writes the last journeys as one page, outside the working tree', () => {
+  const root = withPlaywright();
+  // Nothing has run: there is nothing to show, and it says so.
+  const none = hstack(root, ['view']);
+  assert.deepEqual([none.code, none.out.trim()], [1, 'no journey has run here yet']);
+
+  assert.equal(hstack(root, ['prove', 'e2e/button.spec.ts']).code, 0);
+  const made = hstack(root, ['view', '--json', '--step', '1']);
+  assert.equal(made.code, 0);
+  const { path, tests } = JSON.parse(made.out);
+  assert.equal(tests, 1);
+  // Beside hstack's other state: not a file the project has to ignore.
+  assert.equal(path, join(realpathSync(root), '.git', 'hstack', 'view.html'));
+  assert.equal(spawnSync('git', ['status', '--porcelain'], { cwd: root, encoding: 'utf8' }).stdout.includes('view.html'), false);
+  const html = readFileSync(path, 'utf8');
+  assert.match(html, /<title>the button saves/);
+  const data = JSON.parse(/<script type="application\/json" id="data">([\s\S]*?)<\/script>/.exec(html)[1]);
+  assert.deepEqual([data.tests[0].steps[0].words, data.start], ['POST /api/items → 201', { test: 0, step: 1 }]);
+});
+
+test('`hstack view --open` hands the page to the system\'s opener', { skip: process.platform === 'win32' }, async () => {
+  const root = withPlaywright();
+  assert.equal(hstack(root, ['prove', 'e2e/button.spec.ts']).code, 0);
+  // A stand-in for `open` and `xdg-open` first on PATH: what was asked to be
+  // opened is written down, and no browser is started by a test.
+  const bin = realpathSync(mkdtempSync(join(tmpdir(), 'hstack-open-')));
+  const asked = join(bin, 'asked');
+  for (const name of ['open', 'xdg-open']) {
+    writeFileSync(join(bin, name), `#!/bin/sh\nprintf '%s' "$1" > "${asked}"\n`);
+    chmodSync(join(bin, name), 0o755);
+  }
+  const r = spawnSync(process.execPath, [BIN, 'view', '--open'], { cwd: root, encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } });
+  assert.equal(r.status, 0);
+  const page = join(realpathSync(root), '.git', 'hstack', 'view.html');
+  assert.equal(r.stdout.trim(), page);
+  // The opener is started and not waited for: give it a moment to write.
+  for (let i = 0; i < 50 && !existsSync(asked); i += 1) await new Promise((done) => setTimeout(done, 40));
+  assert.equal(readFileSync(asked, 'utf8'), page);
 });

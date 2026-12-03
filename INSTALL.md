@@ -33,7 +33,7 @@ This prints every check hstack derived for the repository and where each came fr
 ## 4. Record what is already failing (recommended)
 
 ```bash
-hstack verify --all
+hstack check --all
 ```
 
 This runs every check once. It may take a while and may report failures; that is the point. hstack remembers them, so the first turn is not held responsible for what was already red. Report the result; do not start fixing what it finds unless asked.

@@ -24,8 +24,10 @@
  * Copied into your project by hstack; it is yours to edit.
  */
 
-import { test as base, expect, type APIResponse, type Page } from '@playwright/test';
+import { test as base, expect, type APIResponse, type CDPSession, type Page } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
+import { mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 /** Every record a journey creates carries this, so strays are recognisable. */
 export const DISPOSABLE_PREFIX = '__e2e_disposable_';
@@ -233,6 +235,71 @@ export class DataReader {
 // The second fixture argument is named `provide`, not Playwright's
 // conventional `use`. The parameter is positional so the name is free, and
 // `use` trips react-hooks/rules-of-hooks in projects that lint their tests.
+/**
+ * The film: what the page looked like as the journey went.
+ *
+ * A final screenshot shows where a journey ended. It does not show the dialog
+ * that opened and closed on the way, or what the page looked like at the step
+ * that failed. So the browser is asked for a frame whenever the picture
+ * changes, and each is kept with the time it arrived; hstack matches frames to
+ * steps by those times, and its viewer shows the screen at any step.
+ *
+ * Watching costs the journey nothing it can see: the frames are pushed by the
+ * browser's compositor, not asked for between actions. That is a Chromium
+ * facility, so in other browsers there is no film and the final screen stands
+ * alone. Nothing here can fail a test.
+ */
+class Film {
+  readonly frames: { at: number; file: string }[] = [];
+  private session: CDPSession | undefined;
+  private gap = 0;
+  private count = 0;
+
+  constructor(private readonly dir: string) {}
+
+  async start(page: Page): Promise<void> {
+    try {
+      const session = await page.context().newCDPSession(page);
+      this.session = session;
+      session.on('Page.screencastFrame', (frame) => {
+        session.send('Page.screencastFrameAck', { sessionId: frame.sessionId }).catch(() => {});
+        this.keep(frame.data);
+      });
+      // At the page's own size: the frames are looked at in a browser, where
+      // a small one scaled up is a blur.
+      await session.send('Page.startScreencast', { format: 'jpeg', quality: 82, maxWidth: 1920, maxHeight: 1920, everyNthFrame: 1 });
+    } catch { /* not Chromium, or no page yet */ }
+  }
+
+  private keep(data: string): void {
+    const at = Date.now();
+    const last = this.frames[this.frames.length - 1];
+    if (last && at - last.at < this.gap) return;
+    try {
+      mkdirSync(this.dir, { recursive: true });
+      const file = join(this.dir, `frame-${String((this.count += 1)).padStart(4, '0')}.jpg`);
+      writeFileSync(file, Buffer.from(data, 'base64'));
+      this.frames.push({ at, file });
+      // Every frame is kept at first: a quick journey is over in a few of
+      // them. A long one thins its own film rather than losing its ending: at
+      // the limit, every other frame goes and the spacing doubles.
+      if (this.frames.length > 120) {
+        const dropped = this.frames.filter((_, i) => i % 2 === 1);
+        for (const f of dropped) { try { unlinkSync(f.file); } catch { /* already gone */ } }
+        const kept = this.frames.filter((_, i) => i % 2 === 0);
+        this.frames.length = 0;
+        this.frames.push(...kept);
+        this.gap = Math.max(40, this.gap * 2);
+      }
+    } catch { /* a film is not worth a failed run */ }
+  }
+
+  async stop(): Promise<void> {
+    try { await this.session?.send('Page.stopScreencast'); } catch { /* the page may be gone */ }
+    try { await this.session?.detach(); } catch { /* likewise */ }
+  }
+}
+
 export const test = base.extend<{ api: ApiRecorder; data: DataReader; proof: void }>({
   api: async ({ page }, provide) => {
     await provide(new ApiRecorder(page));
@@ -249,12 +316,16 @@ export const test = base.extend<{ api: ApiRecorder; data: DataReader; proof: voi
   // `api` and `data`, so it is torn down before them — the screenshot is taken
   // before cleanup removes what the journey made.
   proof: [async ({ page, api, data }, provide, testInfo) => {
+    const film = new Film(testInfo.outputPath('hstack-film'));
+    await film.start(page);
     await provide();
+    await film.stop();
     try {
       const shot = testInfo.outputPath('hstack-screen.png');
       await base.step('ui: final screen captured', () => page.screenshot({ path: shot }));
       await testInfo.attach('hstack-screen', { path: shot, contentType: 'image/png' });
     } catch { /* the page may already be gone; the rest of the record still stands */ }
+    if (film.frames.length) await testInfo.attach('hstack-film', { contentType: 'application/json', body: JSON.stringify(film.frames) });
     await testInfo.attach('hstack-proof', {
       contentType: 'application/json',
       body: JSON.stringify({

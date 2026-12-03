@@ -7,21 +7,36 @@ Tan's setup: nothing is trusted because prose says so.
 It was worked out inside one real project first (eight pull requests, five
 components) and then rebuilt here from scratch to work in any repository.
 
-## What is built — v0.2.0
+## What is built — v0.3.0
 
 | Part | Where | What it is |
 |---|---|---|
 | Engine | `bin/hstack`, `lib/` | derives a repo's checks, runs them, decides whether a turn may end |
 | Gate | `hooks/hooks.json` | two command hooks: note where the turn began, check where it ended |
 | Pane | `hooks/register.tsx` | the run drawn live, with buttons and `/hstack` |
-| Skills | `skills/` | `verify`, `map`, `prove` |
+| Skills | `skills/` | `check`, `map`, `prove` |
 | Fixture | `templates/` | the three-channel Playwright fixture, and a self-test for it |
 | Journeys | `lib/pw-reporter.cjs`, `lib/journey.mjs` | a Playwright run as tests and steps, for the pane |
+| Words | `lib/words.mjs` | a line of a test as a person would say it |
+| Viewer | `lib/view.mjs` | a journey as one self-contained page: every step with its real screen |
 
 0.2.0 added the last row and redrew the pane as the five stages the whole
 thing started from — briefing, map, pre-flight, clicker, proof — always on
 screen, each lit only when Claude does it. It also made the fourth and fifth
 something the gate asks for rather than something a person starts.
+
+The pane was then redrawn again, after it was used: four stages in plain
+words — context, map, checks, verify — as a fixed list with one detail card,
+journey steps in plain words, and colour only on the dots and on failures.
+The command behind the checks became `hstack check`, to match its stage;
+`hstack verify` still answers. `UI.md` has the reasons.
+
+Then the journey was given its screens. The fixture films it, a frame
+whenever the page changes. The pane first drew those frames in character
+cells, which came out blurry and then scrambled in the terminal that
+mattered; they are now shown in a browser, on a page `hstack view` writes.
+The pane also gained a full-window layout, an editor for the instruction
+files, and the context window as a bar.
 
 ## Decisions, and why
 
@@ -49,6 +64,11 @@ that changed the app and ran no journey is sent back to choose and run the one
 that covers its change — and if it stops again without one, it is let go and
 the pane says so.
 
+**Nothing for the person to run.** No buttons, no "run" commands. Verification
+is the agent's closing workflow — `hstack check`, then `hstack prove` on the
+journey that covers the change, then the report — because the agent is the only one who knows what
+was just changed. The gate is the backstop for when it forgets.
+
 **hstack checks hstack.** The repository carries a manifest and an
 `.hstack.json` for no other reason. The first time it ran on its own
 half-finished pane it found a render that crashed on incomplete project facts,
@@ -66,8 +86,8 @@ lists them instead.
 
 ## Verified, and how
 
-- 120 engine tests, 15 pane tests on four surfaces and 9 fixture tests in a
-  real browser — all five of hstack's own checks, run with `hstack verify --all`
+- 145 engine tests, 30 pane tests on four surfaces and 9 fixture tests in a
+  real browser — all five of hstack's own checks, run with `hstack check --all`
 - `claude plugin validate .` passes; the pane type-checks with `tsc -p .`
 - a Turborepo monorepo with two Go modules: 14 checks derived with no
   configuration; a real type error blocks
@@ -81,10 +101,39 @@ lists them instead.
   `/hstack pause`
 - journeys in a real terminal at 200 columns, against a real Playwright suite:
   run from the pane, and run by Claude with plain `npx playwright test`
-- the five stages in a real session: all grey but briefing before any work;
+- the stages in a real session, under their first names (briefing, map,
+  pre-flight, clicker, proof): all grey but briefing before any work;
   Claude edited the app, ran the journey unprompted, and stopped, lighting
-  clicker, proof and pre-flight in that order; a question with no edits turned
-  them grey again
+  clicker, proof and pre-flight in that order; they stayed lit through a slash
+  command and a question that changed nothing; a stage opened from the
+  keyboard showed its steps, and proof its evidence
+- the closing workflow in a real session with nothing pre-approved: Claude
+  edited, ran the checks, was told a browser run was owed, ran `hstack prove`
+  on the covering journey, checked again and reported each step — with no
+  permission prompt and no input after the task itself; run again after the
+  rename, with `hstack check`
+- the four-stage pane in a real terminal at 180 columns, captured with its
+  colours: all grey before work; green dots and the Verify card with numbered
+  plain-word steps after a task; the number keys 1 to 4 moving the card and
+  closing it; a pane opened in a new session restoring the last results as
+  stale; and a real failure — an app made to answer 201 and store nothing —
+  drawn with red on the failing step, the data observer and nothing else
+- the context bar reading `6% · 63k of 1M` in a live session; `f` seating
+  the pane across a 200-column window and Escape returning it to the dock;
+  and a request for a wider dock (80, 90, 120 columns) leaving it at 67 each
+  time, which is why there is none
+- the whole window at 200 by 56, after it was said to be crumpled in a
+  corner: the card filling the window to its bottom edge, with the context
+  files before anything had run and with the steps and observers
+  after a task; and the editor on a scratch project's `CLAUDE.md` — opened
+  from the list, typed into, saved with Enter and read back from disk, left
+  with Tab — with the person's own instruction file checked unchanged after
+- the viewer: the page built from a real run and looked at in a headless
+  browser — the changed heading legible, the step pressed in the pane the one
+  it opened on; a failing journey over a real application's screenshot, the
+  failed step and the observer that caught it in red; `v` and a step pressed
+  in a live pane, with a stand-in for the system's opener so that no window
+  was opened by a test
 - a real project's credential-free Playwright tests through the reporter, after
   finding that `CI=1` made that project's suite refuse a running dev server
 
@@ -95,9 +144,14 @@ lists them instead.
 - a Claude Code too old to load mods
 - the pane staying closed after the person closes it — the test kit cannot
   raise a person's close
-- the pane's hotkeys in a live terminal (the buttons are pressed in tests)
-- the screenshot drawn as a picture: the test terminal has no graphics
-  protocol, so only the link and the fallback text were seen
+- a mouse click on a stage, a step or a file (pressed from the keyboard in a
+  live terminal, and in tests): whether a click hands the pane the keys, so
+  that a file clicked open can be typed into at once, is not known
+- a save refused because the file changed underneath, outside tests
+- the viewer opened by the real `open` into a real browser from the pane (the
+  page was loaded in a headless one), and on Linux and Windows at all
+- the film in a browser other than Chromium (there is none there, by design:
+  the final screen is shown) and on a journey long enough to thin its frames
 - journeys on a Playwright older than 1.63
 
 ## Left to do
@@ -108,3 +162,9 @@ lists them instead.
 3. The project it started in still carries its own copies of the engine;
    moving it onto the plugin is optional and is the real test of decoupling
 4. Run the gate on Node 18 and on Linux
+5. What the pane still does not use, in the order it would change how it
+   feels: a drawing module of its own (`Client`) for motion — a running stage
+   that visibly runs, a stage that lights rather than appears lit — and for
+   the pointer and arrow keys; `Svg` on the desktop app
+6. The film needs the fixture's `Film`: a project that copied the fixture
+   before it had one shows the final screen only until it copies that part

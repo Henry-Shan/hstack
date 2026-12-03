@@ -51,8 +51,8 @@ test('app code changed and no journey ran: Claude is asked to prove it', async (
   const r = await stop(root);
   assert.deepEqual([r.action, r.why, r.proof.state, r.proof.where], ['block', 'proof', 'none', 'apps/web']);
   assert.match(r.reason, /^hstack: the checks pass, but this turn changed the app and nothing has shown it working in a browser\./);
-  assert.match(r.reason, /npx playwright test <file> --workers=1/);
-  assert.match(r.reason, /\(from apps\/web\)/);
+  assert.match(r.reason, /`hstack prove <journey file>` \(the journeys are under apps\/web\), exactly that with nothing appended/);
+  assert.ok(!r.reason.includes('npx playwright'), 'one name for the step, everywhere');
 });
 
 test('a journey that passed after the edit satisfies it', async () => {

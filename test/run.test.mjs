@@ -75,8 +75,11 @@ test('checks run concurrently, and results keep the order given', async () => {
 test('tailOf drops npm chatter and colour, and keeps the last forty lines', () => {
   const out = ['\x1b[31msrc/x.ts(1,1): error TS1\x1b[0m', '', 'npm error code 2', 'npm error A complete log of this run can be found in: /x', 'npm ERR! old style'].join('\n');
   assert.deepEqual(tailOf(out), ['src/x.ts(1,1): error TS1']);
+  // Long output keeps both ends: a compiler's first error and a crash's one
+  // real line are at the top, a test runner's summary at the bottom.
   const long = Array.from({ length: 100 }, (_, i) => `line ${i}`).join('\n');
-  assert.deepEqual([tailOf(long).length, tailOf(long)[0], tailOf(long).at(-1)], [40, 'line 60', 'line 99']);
+  const kept = tailOf(long);
+  assert.deepEqual([kept.length, kept[0], kept[7], kept[8], kept[9], kept.at(-1)], [40, 'line 0', 'line 7', '… 61 lines …', 'line 69', 'line 99']);
 });
 
 test('the syntax floor catches a broken script in each language, and leaves nothing behind', async () => {

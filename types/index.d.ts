@@ -20,6 +20,12 @@ export type HstackStep = {
   n: number
   /** The test's own line where there is one, else Playwright's name for it. */
   title: string
+  /** The same step as a person would say it: `click "Save"`. Absent where the title already is that. */
+  words?: string
+  /** Plumbing — a screenshot, cleanup. Not worth a line unless it failed. */
+  quiet?: boolean
+  /** Absolute path of the film's frame that shows what this step did, where there is a film: for the viewer. */
+  frame?: string
   depth: number
   status: 'running' | 'passed' | 'failed'
   error?: string
@@ -60,10 +66,12 @@ export type HstackJourney = {
 
 export type HstackLive = HstackJourney & {
   at: string
-  /** The turn it ran in, so the pane knows whether it is this turn's. */
-  turn?: number
+  /** The code revision it ran against: see HstackStages.rev. */
+  rev?: number
   isRunning?: boolean
 }
+
+export type HstackStageName = 'context' | 'map' | 'checks' | 'verify'
 
 /** What the gate concluded about showing the change working in a browser. */
 export type HstackProofVerdict = {
@@ -82,12 +90,52 @@ export type HstackProject = {
 
 /** Which stages Claude has actually used, and when. */
 export type HstackStages = {
-  /** Counts prompts: a stage is lit when it was used in the current one. */
+  /**
+   * Counts Claude's edits. A check or a journey is lit while it is about the
+   * code as it stands — while no edit has been made since it ran.
+   */
+  rev: number
+  /** Counts turns: the map is lit when it was consulted in the current one. */
   turn: number
+  /** Claude is running the checks itself right now. */
+  isChecking?: boolean
+  /**
+   * The stage shown in the card: one the person picked, `null` where they
+   * closed the card. Absent, the card follows what is happening.
+   */
+  selected?: HstackStageName | null
+  /** The journey whose steps the Verify card shows, by test id, when the person picked one. */
+  test?: string
+  /** The instruction file open in the Context card's editor, by absolute path. */
+  file?: string
   /** Instruction files heard loading in this session, as absolute paths with a label. */
-  briefing: { label: string; path: string }[]
+  instructions: { label: string; path: string }[]
   /** The last use of the code map. */
   map?: { what: string; turn: number }
+}
+
+/** An instruction file open for editing in the pane. */
+export type HstackDoc = {
+  path: string
+  label: string
+  /** The file as it stands on disk, as far as the pane knows: what was read, or what was last saved. */
+  text: string
+  /** What `$.fs` calls the file's version: a save lands only while the file still stands at it. */
+  version?: number
+  /** What happened last: saved, or why not. */
+  note?: string
+  isProblem?: boolean
+  /** Too long to edit in a text field: shown the way out instead. */
+  isTooLong?: boolean
+}
+
+/** How full the context window is, as the status line has it. */
+export type HstackUsage = {
+  /** 0 to 100. */
+  percent: number
+  tokens?: number
+  /** The window's size, in tokens. */
+  window: number
 }
 
 export type HstackRun = {
@@ -103,8 +151,8 @@ export type HstackRun = {
   changed: number
   /** When it started, ISO. */
   at?: string
-  /** The turn it ran in. */
-  turn?: number
+  /** The code revision it ran against: see HstackStages.rev. */
+  rev?: number
   proof?: HstackProofVerdict
   /** `proof` when the turn was sent back for a browser run, not a failing check. */
   why?: string
@@ -128,6 +176,8 @@ declare module 'claude-code' {
       live: Shaped<HstackLive | null>
       project: Shaped<HstackProject | null>
       stages: Shaped<HstackStages>
+      usage: Shaped<HstackUsage | null>
+      doc: Shaped<HstackDoc | null>
       isPaused: boolean
       isDismissed: boolean
     }

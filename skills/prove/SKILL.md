@@ -15,12 +15,13 @@ A passing browser assertion does not show that a feature works. The screen can d
 
 ## When
 
-After changing code a user can reach — a screen, a form, an endpoint a screen calls — and before you stop: run the journey that covers it. Where a project has Playwright, hstack's gate asks for this once if you skip it, and a failing journey is sent back to you with the step that failed.
+After changing code a user can reach — a screen, a form, an endpoint a screen calls — and after `hstack check` passes its checks: run the journey that covers the change. This is your step, part of finishing the task; nobody else knows which journey covers what you just did. `hstack check` tells you when it is owed, and the gate asks once if you skip it.
 
 1. Find the journey that covers what you changed (search the Playwright test directory for the screen or route).
-2. Run it: `npx playwright test <file> --workers=1`, from the directory that holds `playwright.config`.
+2. Run it: `hstack prove <journey file>` — exactly that, with nothing appended. It runs the file in the suite it belongs to, one worker, and prints each step; it needs no permission.
 3. If none covers it, write one — below — and run that.
 4. If it fails, the failure is yours until shown otherwise: read the failing step and the screenshot, fix the code, run it again.
+5. Run `hstack check` once more: it exits 0 when the checks pass and a journey has passed since your last edit.
 
 ## Setting it up in a project
 
@@ -65,9 +66,11 @@ Rules that matter:
 ## Running
 
 ```bash
-npx playwright test path/to/journey.spec.ts --workers=1
+hstack prove path/to/journey.spec.ts
 ```
 
-Run it exactly like that. While hstack is installed, any Playwright run in the session reports to the pane by itself: each test with the journey's own lines as steps, the failing step with what was expected and received, and — from this fixture — what the screen, the wire and the store each showed, with a screenshot of the final screen. `hstack journeys` prints the same record as text, including the screenshot's path; read the screenshot when a failure is not explained by its step.
+The fixture also films the journey — a frame whenever the page changes — and the person can open it in their browser from the pane, every step with its screen. Nothing to do for it; it is Chromium only and cannot fail a test.
 
-`/hstack journeys` (or `hstack verify --kind e2e`) runs every Playwright suite hstack found. To have chosen journeys run at the end of each turn, add them to `.hstack.json` as a check, or name the suite under `runAtGate` (see the verify skill).
+Run it exactly like that. It reports to the pane as it goes (a plain `npx playwright test` usually does too, but `hstack prove` always does): each test with the journey's own lines as steps, the failing step with what was expected and received, and — from this fixture — what the screen, the wire and the store each showed, with a screenshot of the final screen. `hstack journeys` prints the same record as text, including the screenshot's path; read the screenshot when a failure is not explained by its step.
+
+`hstack check --kind e2e` runs every Playwright suite hstack found, which is rarely what a task needs. To have chosen journeys run with the checks every time, add them to `.hstack.json` as a check, or name the suite under `runAtGate` (see the verify skill).

@@ -390,7 +390,7 @@ test('a check that names its paths runs for them even when they are documentatio
   });
   const { checks } = derived(root);
   const hit = (...files) => names(select(checks, files).selected);
-  assert.deepEqual(hit('skills/verify/SKILL.md'), ['validate'], 'named paths are meant');
+  assert.deepEqual(hit('skills/check/SKILL.md'), ['validate'], 'named paths are meant');
   assert.deepEqual(hit('README.md'), [], 'a README still runs nothing');
   assert.deepEqual(hit('docs/guide.md', 'src/a.ts'), ['lint'], 'and derived checks still ignore prose');
 });

@@ -67,10 +67,12 @@ const UNPROVED = ndjson(
 const SAVED = {
   id: 'a', title: 'a saved item reaches the screen, the API and the store', status: 'passed', ms: 310,
   screen: '/tmp/out/saved/hstack-screen.png',
+  // As the engine sends them: the test's own line, and how it reads.
   steps: [
-    { n: 1, title: "page.goto('/inventory')", depth: 0, status: 'passed' },
-    { n: 2, title: "page.getByRole('button', { name: 'Save' }).click()", depth: 0, status: 'passed' },
-    { n: 3, title: 'api: POST /api/items → 201', depth: 0, status: 'passed' },
+    { n: 1, title: "page.goto('/inventory')", words: 'go to /inventory', depth: 0, status: 'passed', frame: '/tmp/out/saved/hstack-film/frame-0001.png' },
+    { n: 2, title: "page.getByRole('button', { name: 'Save' }).click()", words: 'click "Save"', depth: 0, status: 'passed', frame: '/tmp/out/saved/hstack-film/frame-0002.png' },
+    { n: 3, title: 'api: POST /api/items → 201', words: 'POST /api/items → 201', depth: 0, status: 'passed', frame: '/tmp/out/saved/hstack-film/frame-0002.png' },
+    { n: 4, title: 'ui: final screen captured', words: 'final screen captured', quiet: true, depth: 0, status: 'passed' },
   ],
   proof: {
     api: { calls: 2, serverErrors: 0, asserted: [{ method: 'POST', expected: 201, actual: 201, url: '/api/items', ok: true }] },
@@ -82,8 +84,8 @@ const BROKEN = {
   id: 'b', title: 'saving against a broken API is caught on the wire', status: 'failed', ms: 180,
   screen: '/tmp/out/broken/hstack-screen.png',
   steps: [
-    { n: 4, title: "page.getByRole('button', { name: 'Save' }).click()", depth: 0, status: 'passed' },
-    { n: 5, title: 'api: POST /api/items?fail=1 → 201', depth: 0, status: 'failed', error: 'Expected: 201 · Received: 500' },
+    { n: 4, title: "page.getByRole('button', { name: 'Save' }).click()", words: 'click "Save"', depth: 0, status: 'passed' },
+    { n: 5, title: 'api: POST /api/items?fail=1 → 201', words: 'POST /api/items?fail=1 → 201', depth: 0, status: 'failed', error: 'Expected: 201 · Received: 500' },
   ],
   proof: {
     api: { calls: 2, serverErrors: 1, asserted: [{ method: 'POST', expected: 201, actual: 500, url: '/api/items?fail=1', ok: false }] },
@@ -115,11 +117,43 @@ function host(on: On, stream: (argv: readonly string[]) => string, project: obje
   const ran: (readonly string[])[] = []
   const statuses: (string | undefined)[] = []
   const opened: string[] = []
+  const opens: { columns?: number; placement?: string }[] = []
   const answers = { journeys: 'null', project: JSON.stringify(project) }
   on('command.register', () => ({ value: { command: 'hstack' } }))
   on('ui.open', (_, e) => {
     opened.push(e.id)
+    opens.push({ ...(e.columns !== undefined ? { columns: e.columns } : {}), ...(e.placement !== undefined ? { placement: e.placement } : {}) })
     return { value: { isPlaced: true } }
+  })
+  // The status line's own figures: a third of a 200k window, to begin with.
+  const context = { tokens: 68_000, window: 200_000, percent: 34 }
+  on('session.usage', () => ({ value: { startedAt: 0, context: { ...context }, rateLimits: [] } }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  // The disk, for the editor: what each file holds and the version it stands at.
+  const disk = new Map<string, { text: string; version: number }>([
+    ['/repo/CLAUDE.md', { text: '# Project\n\nUse pnpm.\n', version: 7 }],
+    ['/Users/someone/.claude/CLAUDE.md', { text: 'Lead with the answer.\n', version: 3 }],
+  ])
+  const written: { path: string; text: string; ifVersion?: number }[] = []
+
+  on('fs.read', (_, e) => {
+    const file = disk.get(e.path)
+    if (file === undefined) throw new Error(`ENOENT: ${e.path}`)
+    return { value: file.text }
+  })
+  on('fs.stat', (_, e) => {
+    const file = disk.get(e.path)
+    if (file === undefined) throw new Error(`ENOENT: ${e.path}`)
+    return { value: { kind: 'file' as const, size: file.text.length, mtimeMs: 0, isLink: false, version: file.version } }
+  })
+  on('fs.write', (_, e) => {
+    written.push({ path: e.path, text: e.text, ...(e.ifVersion !== undefined ? { ifVersion: e.ifVersion } : {}) })
+    const file = disk.get(e.path)
+    // Conditional, as the engine's is: a write lands only at the version named.
+    if (e.ifVersion !== undefined && file !== undefined && file.version !== e.ifVersion) return { value: { isSet: false, version: file.version } }
+    const version = (file?.version ?? 0) + 1
+    disk.set(e.path, { text: e.text, version })
+    return { value: { isSet: true, version } }
   })
   on('ui.status', (_, e) => {
     statuses.push(e.text)
@@ -129,14 +163,19 @@ function host(on: On, stream: (argv: readonly string[]) => string, project: obje
   on('session.cwd', () => ({ value: '/repo' }))
   on('classic.Stop', () => ({}))
   on('classic.InstructionsLoaded', () => ({}))
-  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('prompt.compose', () => ({ sections: [{ id: 'intro', text: 'You are Claude.', scope: 'shared' as const }] }))
   on('process.run', (_, e) => {
     ran.push(e.argv)
     const stdout = e.argv.includes('journeys') ? answers.journeys : e.argv.includes('project') ? answers.project : ''
     return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
-  on('tool.call', () => ({ result: {} }))
+  // A test can hold a tool call open, to look at the pane while it runs.
+  const hold: { until?: Promise<void> } = {}
+  on('tool.call', async () => {
+    if (hold.until !== undefined) await hold.until
+    return { result: {} }
+  })
   on('process.spawn', async function* (_, e) {
     spawned.push({ argv: e.argv, cwd: e.cwd })
     yield { stream: 'stdout' as const, text: stream(e.argv) }
@@ -145,39 +184,120 @@ function host(on: On, stream: (argv: readonly string[]) => string, project: obje
   // Runs are started unawaited, so that the end of a turn is not held up by
   // drawing. `settle` is the step between starting one and looking at it.
   const clock = mock.clock(on)
-  return { spawned, ran, statuses, opened, answers, settle: () => clock.settle() }
+  return { spawned, ran, statuses, opened, opens, context, disk, written, answers, hold, settle: () => clock.settle() }
 }
 
 const STOP = { session_id: 's1', cwd: '/repo', stop_hook_active: false } as const
-const PROMPT = { text: 'next task', wait: false, origin: { kind: 'composer' } } as const
 const COMMAND = { command: 'hstack', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 } } as const
+const EDIT = { tool: 'Edit', file_path: '/repo/src/a.ts', old_string: 'a', new_string: 'b' } as const
 
 async function begin($: Engine, seen: ReturnType<typeof host>) {
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
   await seen.settle()
 }
 
-const texts = async (ui: { findAll: (q: { type: 'Text' }) => Promise<{ text: string }[]> }) => (await ui.findAll({ type: 'Text' })).map(t => t.text)
+type Drawing = {
+  find: (q: { key: string }) => Promise<{ text: string; props?: Record<string, unknown> } | undefined>
+  findAll: (q: { type: 'Text' }) => Promise<{ text: string }[]>
+}
 
-test('all five stages are on screen from the start, each grey until it happens', async ($, on) => {
+/** One stage's row, as text: its dot, its name and its line. */
+const row = async (ui: Drawing, id: string) => ((await ui.find({ key: `stage-${id}` }))?.text ?? '').replace(/\s+/g, ' ').trim()
+const texts = async (ui: Drawing) => (await ui.findAll({ type: 'Text' })).map(t => t.text)
+/** The line under Verify: what each observer saw, `ui ✓ api ✗ data ✓`. */
+const observers = async (ui: Drawing) => (await texts(ui)).filter(t => /^(ui|api|data) [✓✗–·]/.test(t)).map(t => t.trim()).join(' ')
+/** The stage the card is about, or undefined when there is no card. */
+const carded = async (ui: Drawing) => (await texts(ui)).find(t => ABOUT.includes(t))
+const ABOUT = ['the instructions Claude is working under', 'the code graph, when Claude consults it', 'lint, types and tests on what this turn changed', 'the change, driven in a real browser']
+const [CONTEXT, , CHECKS, VERIFY] = ABOUT
+
+test('four stages, one line each, all grey but the context, and no card before anything has happened', async ($, on) => {
   const seen = host(on, () => PASSING)
   await begin($, seen)
 
   for (const surface of SURFACES) {
     const ui = await $.ui.mount({ ...PANE, surface })
-    const lines = await texts(ui)
-    // Hollow dot: not done this turn. The briefing is the one thing already true.
-    expect(lines.filter(l => /^[○●◐] [A-Z-]+$/.test(l))).toEqual(['● BRIEFING', '○ MAP', '○ PRE-FLIGHT', '○ CLICKER', '○ PROOF'])
-    expect(lines).toContain('~/.claude/CLAUDE.md, CLAUDE.md')
-    expect(lines).toContain('not consulted this turn · graph is 6 commits old')
-    expect(lines).toContain('runs when a turn leaves edits · lint, typecheck, test:web')
-    expect(lines).toContain('no browser run this turn')
-    expect(lines).toContain('nothing proved this turn')
+    expect(await row(ui, 'context')).toBe('● Context 2 instruction files')
+    expect(await row(ui, 'map')).toBe('○ Map not consulted · graph is 6 commits old')
+    expect(await row(ui, 'checks')).toBe('○ Checks not run yet · 3 checks')
+    expect(await row(ui, 'verify')).toBe('○ Verify no browser run yet')
+    expect(await observers(ui)).toBe('ui · api · data ·')
+    // Nothing has happened, so there is nothing to read: four rows and no card.
+    expect(await carded(ui)).toBeUndefined()
+    // The names from before this layout are gone.
+    for (const id of ['briefing', 'preflight', 'clicker', 'proof']) expect(await ui.find({ key: `stage-${id}` })).toBeUndefined()
     await ui.unmount()
   }
 })
 
-test('pre-flight lights up when the checks run, and shows each one', async ($, on) => {
+test('the card shows one stage at a time: the one pressed, and nothing when it is pressed again', async ($, on) => {
+  const seen = host(on, () => PASSING)
+  await begin($, seen)
+  await $.classic.Stop(STOP)
+  await seen.settle()
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    // The checks just ran, so they are what the card is about.
+    expect(await row(ui, 'checks')).toBe('● Checks 2 checks passed')
+    expect(await carded(ui)).toBe(CHECKS)
+    expect(await texts(ui)).toContain('✓ lint')
+    expect(await texts(ui)).toContain('npm run lint')
+    expect(await texts(ui)).toContain('4.0s')
+
+    // Another stage takes the card; the rows above it say what they said.
+    await ui.press({ key: 'stage-context' })
+    expect(await carded(ui)).toBe(CONTEXT)
+    expect((await ui.find({ key: 'file-0' }))?.text).toBe('~/.claude/CLAUDE.md')
+    expect((await ui.find({ key: 'file-1' }))?.text).toBe('CLAUDE.md')
+    expect(await texts(ui)).not.toContain('✓ lint')
+    expect(await row(ui, 'checks')).toBe('● Checks 2 checks passed')
+
+    // Pressed again, the card closes.
+    await ui.press({ key: 'stage-context' })
+    expect(await carded(ui)).toBeUndefined()
+    await ui.press({ key: 'stage-checks' })
+    expect(await carded(ui)).toBe(CHECKS)
+    await ui.press({ key: 'stage-checks' })
+    await $.turn.start({ text: 'next', turnId: `next-${surface}` })
+    await seen.settle()
+    await ui.unmount()
+  }
+})
+
+test('a pick holds through an edit and a run that passes; a new turn or a failure takes the card back', async ($, on) => {
+  let stream = PASSING
+  const seen = host(on, () => stream)
+  await begin($, seen)
+  await $.classic.Stop(STOP)
+  await seen.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'stage-context' })
+
+  // Someone reading the context is still reading it after Claude edits a
+  // file and the checks pass again.
+  await $.tool.call(EDIT)
+  await $.classic.Stop(STOP)
+  await seen.settle()
+  expect(await carded(ui)).toBe(CONTEXT)
+
+  // A new piece of work: the card follows what happens again.
+  await $.turn.start({ text: 'next', turnId: 't2' })
+  await seen.settle()
+  expect(await carded(ui)).toBe(CHECKS)
+
+  // And a failure is never left behind a pick.
+  await ui.press({ key: 'stage-map' })
+  stream = FAILING
+  await $.tool.call(EDIT)
+  await $.classic.Stop(STOP)
+  await seen.settle()
+  expect(await carded(ui)).toBe(CHECKS)
+  expect(await texts(ui)).toContain('✗ typecheck')
+  await ui.unmount()
+})
+
+test('a failure takes the card by itself: nobody should have to press anything to see why it is red', async ($, on) => {
   const seen = host(on, () => FAILING)
   await begin($, seen)
   await $.classic.Stop(STOP)
@@ -189,9 +309,12 @@ test('pre-flight lights up when the checks run, and shows each one', async ($, o
 
   for (const surface of SURFACES) {
     const ui = await $.ui.mount({ ...PANE, surface })
+    expect(await row(ui, 'checks')).toBe('● Checks 1 of 3 checks failed')
+    expect(await carded(ui)).toBe(CHECKS)
     const lines = await texts(ui)
-    expect(lines).toContain('● PRE-FLIGHT')
-    expect(lines).toContain('1 of 3 checks failed — sent back to be fixed (attempt 1 of 3) · 30s')
+    expect(lines).toContain('failing')
+    // What the gate did about it is in the card, not crowding the row.
+    expect(lines).toContain('sent back to be fixed · attempt 1 of 3')
     expect(lines).toContain('✗ typecheck')
     expect(lines).toContain('npm run typecheck')
     expect(lines).toContain('  lib/badge.tsx(14,3): error TS2322: Type mismatch')
@@ -201,105 +324,133 @@ test('pre-flight lights up when the checks run, and shows each one', async ($, o
     // A pass says how much passed, not just that it did.
     expect(lines).toContain('Tests 1324 passed (1324)')
     expect(lines).toContain('– go-test  go is not installed')
-    // Two notes about CI become one short line.
     expect(lines).toContain('CI also runs test:rbac, bench:test — not mirrored here')
     expect(lines).not.toContain('noise')
-    // The stages that did not happen stay grey.
-    expect(lines).toContain('○ CLICKER')
-    expect(lines).toContain('○ PROOF')
     await ui.unmount()
   }
 })
 
-test('a new prompt turns the lights off again', async ($, on) => {
+test('results stay lit across prompts and commands, and go grey when Claude edits a file', async ($, on) => {
   const seen = host(on, () => PASSING)
   await begin($, seen)
   await $.classic.Stop(STOP)
   await seen.settle()
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await texts(ui)).toContain('● PRE-FLIGHT')
-  expect(await texts(ui)).toContain('2 checks passed · 4.0s')
-  expect(seen.statuses.at(-1)).toBeUndefined()
+  expect(await row(ui, 'checks')).toBe('● Checks 2 checks passed')
+  expect(await texts(ui)).toContain('checked')
 
-  await $.prompt.submit(PROMPT)
-  const after = await texts(ui)
-  expect(after).toContain('○ PRE-FLIGHT')
-  expect(after).not.toContain('✓ lint')
-  // Grey, not blank: what it found last time is still there to read.
-  expect(after).toContain('last: 2 checks passed')
-  // The briefing is not something done per turn: it stays.
-  expect(after).toContain('● BRIEFING')
+  // The person opens the pane, asks something, a notification starts a turn:
+  // none of that makes the checks untrue. This is what the first version got
+  // wrong — it greyed everything on any new prompt, a slash command included.
+  await $.command.run({ ...COMMAND, args: '' })
+  await $.turn.start({ text: 'what does this do?', turnId: 't2' })
+  await seen.settle()
+  expect(await row(ui, 'checks')).toBe('● Checks 2 checks passed')
+
+  // An edit does: the checks were about code that is no longer there.
+  await $.tool.call(EDIT)
+  await seen.settle()
+  expect(await row(ui, 'checks')).toBe('○ Checks stale · 2 checks passed')
+  expect(await texts(ui)).toContain('edited since')
+
+  // And running them again lights it back up.
+  await $.classic.Stop(STOP)
+  await seen.settle()
+  expect(await row(ui, 'checks')).toBe('● Checks 2 checks passed')
   await ui.unmount()
 })
 
-test('briefing lists instruction files as they load; map lights when Claude consults the graph', async ($, on) => {
+test('context lists instruction files as they load; map lights when Claude consults the graph', async ($, on) => {
   const seen = host(on, () => PASSING, { ...PROJECT, instructions: [] })
   await begin($, seen)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await texts(ui)).toContain('○ BRIEFING')
-  expect(await texts(ui)).toContain('no CLAUDE.md or AGENTS.md here')
+  expect(await row(ui, 'context')).toBe('○ Context no CLAUDE.md or AGENTS.md here')
 
   await $.classic.InstructionsLoaded({ file_path: '/repo/CLAUDE.md', memory_type: 'Project', load_reason: 'session_start', cwd: '/repo' })
   await $.classic.InstructionsLoaded({ file_path: '/repo/apps/web/CLAUDE.md', memory_type: 'Project', load_reason: 'nested_traversal', cwd: '/repo' })
   await $.classic.InstructionsLoaded({ file_path: '/Users/someone/.claude/CLAUDE.md', memory_type: 'User', load_reason: 'session_start', cwd: '/repo' })
-  expect(await texts(ui)).toContain('● BRIEFING')
-  expect(await texts(ui)).toContain('CLAUDE.md, apps/web/CLAUDE.md, ~/.claude/CLAUDE.md')
+  expect(await row(ui, 'context')).toBe('● Context 3 instruction files')
+  await ui.press({ key: 'stage-context' })
+  const listed = []
+  for (const i of [0, 1, 2]) listed.push((await ui.find({ key: `file-${i}` }))?.text)
+  expect(listed).toEqual(['CLAUDE.md', 'apps/web/CLAUDE.md', '~/.claude/CLAUDE.md'])
 
   // A file already known from the disk is not listed twice when it is heard.
   seen.answers.project = JSON.stringify(PROJECT)
-  await $.prompt.submit(PROMPT)
+  await $.turn.start({ text: 'next', turnId: 't2' })
   await seen.settle()
-  expect(await texts(ui)).toContain('~/.claude/CLAUDE.md, CLAUDE.md, apps/web/CLAUDE.md')
+  expect(await row(ui, 'context')).toBe('● Context 3 instruction files')
 
   await $.tool.call({ tool: 'Bash', command: 'ls && git status' })
   await seen.settle()
-  expect(await texts(ui)).toContain('○ MAP')
+  expect(await row(ui, 'map')).toBe('○ Map not consulted · graph is 6 commits old')
 
   await $.tool.call({ tool: 'Bash', command: 'cd /repo && graphify explain "ApiClient" | head -40' })
   await seen.settle()
-  expect(await texts(ui)).toContain('● MAP')
-  expect(await texts(ui)).toContain('graphify explain "ApiClient"')
+  expect(await row(ui, 'map')).toBe('● Map asked: graphify explain "ApiClient"')
 
-  await $.prompt.submit(PROMPT)
-  expect(await texts(ui)).toContain('○ MAP')
+  // The map is consulted per piece of work: the next turn starts it grey.
+  await $.turn.start({ text: 'another', turnId: 't3' })
+  await seen.settle()
+  expect(await row(ui, 'map')).toBe('○ Map not consulted · graph is 6 commits old')
   await $.tool.call({ tool: 'Read', file_path: '/repo/graphify-out/GRAPH_REPORT.md' })
   await seen.settle()
-  expect(await texts(ui)).toContain('read GRAPH_REPORT.md')
+  expect(await row(ui, 'map')).toBe('● Map asked: read GRAPH_REPORT.md')
   await ui.unmount()
 })
 
-test('clicker and proof light up for a browser run: steps, the three observers, the screenshot', async ($, on) => {
+test('verify lights for a browser run: the journeys, one journey’s steps in plain words, and what each observer saw', async ($, on) => {
   const seen = host(on, () => JOURNEY)
   await begin($, seen)
 
+  await $.classic.Stop(STOP)
+  await seen.settle()
+
   for (const surface of SURFACES) {
     const ui = await $.ui.mount({ ...PANE, surface })
-    await ui.press({ key: 'journeys' })
-    expect(seen.spawned.at(-1)?.argv.slice(2)).toEqual(['verify', '--kind', 'e2e', '--ndjson'])
-    const lines = await texts(ui)
 
-    expect(lines).toContain('● CLICKER')
-    expect(lines).toContain('1 of 2 journeys failed')
-    expect(lines).toContain('✓ a saved item reaches the screen, the API and the store')
-    expect(lines).toContain('✗ saving against a broken API is caught on the wire')
-    // The steps are the journey's own lines, and the one that failed says why.
-    expect(lines).toContain("✓ page.goto('/inventory')")
-    expect(lines).toContain('✗ api: POST /api/items?fail=1 → 201')
-    expect(lines).toContain('  Expected: 201 · Received: 500')
-
-    expect(lines).toContain('● PROOF')
-    expect(lines).toContain('ui ✓ · api ✗ · data ✓')
-    expect(lines).toContain('✓ POST /api/items → 201 · 2 calls')
-    expect(lines).toContain('✓ /api/items/1 stored')
-    expect(lines).toContain('✗ POST /api/items?fail=1 expected 201, got 500 · 2 calls · 1 server error')
+    // A failing journey takes the card, and it is the failing one whose
+    // steps are shown.
+    expect(await row(ui, 'verify')).toBe('● Verify 1 of 2 journeys failed')
+    expect(await observers(ui)).toBe('ui ✓ api ✗ data ✓')
+    expect(await carded(ui)).toBe(VERIFY)
+    expect((await ui.find({ key: 'test-a' }))?.text).toBe('✓ a saved item reaches the screen, the API and the store')
+    expect((await ui.find({ key: 'test-b' }))?.text).toBe('✗ saving against a broken API is caught on the wire')
+    let lines = await texts(ui)
+    // Steps are said the way a person would say them, and numbered.
+    expect(lines).toContain('click "Save"')
+    expect(lines).toContain('  1  ')
+    // The one that failed says why, and shows the test's own line: that is
+    // the line that has to be fixed.
+    expect(lines).toContain('✗ 2  ')
+    expect(lines).toContain('POST /api/items?fail=1 → 201')
+    expect(lines).toContain('Expected: 201 · Received: 500')
+    expect(lines).toContain('api: POST /api/items?fail=1 → 201')
+    expect(lines).not.toContain("page.getByRole('button', { name: 'Save' }).click()")
+    // What each observer saw of that journey.
+    expect(lines).toContain('POST /api/items?fail=1 expected 201, got 500 · 2 calls · 1 server error')
     expect(lines).toContain('nothing read back')
+    expect(lines).not.toContain('go to /inventory')
 
-    // The screenshot: a link everywhere, the picture where a surface draws one.
-    const whole = (await ui.findAll({ text: /final screen/ }))[0]?.text ?? ''
-    expect(whole.split('final screen ↗').length - 1).toBe(2)
-    const picture = await ui.find({ key: 'screen' })
-    if (surface === 'terminal') expect(picture).toBeDefined()
-    else expect(picture).toBeUndefined()
+    // The other journey, picked: its steps, without the plumbing.
+    await ui.press({ key: 'test-a' })
+    lines = await texts(ui)
+    expect(lines).toContain('go to /inventory')
+    expect(lines).toContain('POST /api/items → 201')
+    expect(lines).not.toContain('final screen captured')
+    expect(lines).toContain('POST /api/items → 201 · 2 calls')
+    expect(lines).toContain('/api/items/1 stored')
+    expect(lines).not.toContain('Expected: 201 · Received: 500')
+
+    // The screens themselves are a press away, in the browser.
+    expect((await ui.find({ key: 'screen-a' }))?.text).toBe('view the screens ↗')
+
+    // Another stage in the card: the journey is gone, the row is not.
+    await ui.press({ key: 'stage-map' })
+    expect(await texts(ui)).not.toContain('go to /inventory')
+    expect(await row(ui, 'verify')).toBe('● Verify 1 of 2 journeys failed')
+    await $.turn.start({ text: 'next', turnId: `next-${surface}` })
+    await seen.settle()
     await ui.unmount()
   }
 })
@@ -307,15 +458,16 @@ test('clicker and proof light up for a browser run: steps, the three observers, 
 test('a browser suite that dies before its first test says why', async ($, on) => {
   const seen = host(on, () => DEAD)
   await begin($, seen)
+  await $.classic.Stop(STOP)
+  await seen.settle()
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  await ui.press({ key: 'journeys' })
   const lines = await texts(ui)
   expect(lines).toContain('✗ e2e:web')
   expect(lines).toContain('  Error: http://localhost:3000 is already used')
   await ui.unmount()
 })
 
-test('a run Claude starts itself is followed while it runs, and lights clicker and proof', async ($, on) => {
+test('a run Claude starts itself is followed while it runs, and lights verify', async ($, on) => {
   const follow = ndjson(
     { t: 'tick' },
     { t: 'journey', name: 'claude', total: 1, done: 0, at: '2026-12-02T22:20:00.000Z', test: { ...SAVED, status: 'running', steps: SAVED.steps.slice(0, 1), proof: undefined, screen: undefined } },
@@ -331,39 +483,90 @@ test('a run Claude starts itself is followed while it runs, and lights clicker a
   expect(seen.spawned.length).toBe(0)
 
   seen.answers.journeys = JSON.stringify({ total: 1, done: 1, status: 'passed', tests: [SAVED], at: '2026-12-02T22:20:00.000Z' })
-  await $.tool.call({ tool: 'Bash', command: 'npx playwright test e2e/inventory.spec.ts --workers=1' })
+  await $.tool.call({ tool: 'Bash', command: 'hstack prove e2e/inventory.spec.ts' })
   await seen.settle()
   expect(seen.spawned[0]?.argv.slice(2)).toEqual(['journeys', '--follow'])
   expect(seen.opened.length > 0).toBe(true)
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  const lines = await texts(ui)
-  expect(lines).toContain('● CLICKER')
-  expect(lines).toContain('1 journey passed')
-  expect(lines).toContain("✓ page.goto('/inventory')")
-  expect(lines).toContain('● PROOF')
-  expect(lines).toContain('ui ✓ · api ✓ · data ✓')
+  expect(await row(ui, 'verify')).toBe('● Verify 1 journey passed')
+  expect(await observers(ui)).toBe('ui ✓ api ✓ data ✓')
+  // One journey: its title, its steps and its evidence, with nothing to pick.
+  expect(await carded(ui)).toBe(VERIFY)
+  expect(await ui.find({ key: 'test-a' })).toBeUndefined()
+  expect(await texts(ui)).toContain('a saved item reaches the screen, the API and the store')
+  expect(await texts(ui)).toContain('go to /inventory')
 
-  await $.prompt.submit(PROMPT)
-  const next = await texts(ui)
-  expect(next).toContain('○ CLICKER')
-  expect(next).toContain('last: 1 journey passed')
-  expect(next).not.toContain("✓ page.goto('/inventory')")
+  // Edited after the browser looked: what it saw is no longer what is there.
+  await $.tool.call(EDIT)
+  await seen.settle()
+  expect(await row(ui, 'verify')).toBe('○ Verify stale · 1 journey passed')
+  expect(await observers(ui)).toBe('ui · api · data ·')
   await ui.unmount()
 })
 
-test('proof says when the gate asked for a browser run and none has happened', async ($, on) => {
+const RECORD = {
+  trigger: 'gate', at: '2026-12-02T22:15:00.000Z', ms: 4000, ok: true, changed: 2, unavailable: [], notes: [],
+  checks: [
+    { name: 'lint', kind: 'lint', command: 'npm run lint', state: 'passed', ms: 900, tail: [] },
+    { name: 'typecheck', kind: 'typecheck', command: 'npm run typecheck', state: 'passed', ms: 3100, tail: [] },
+  ],
+  proof: { state: 'passed' }, gate: { action: 'pass', maxAttempts: 3 },
+}
+
+test('a pane opened later shows the last run on record: lit if the code has not changed since', async ($, on) => {
+  // A session that began before the pane, a reload, a new morning: the
+  // answer to "did the checks pass" is on disk, and four grey dots is wrong.
+  const seen = host(on, () => PASSING, { ...PROJECT, last: { ...RECORD, isCurrent: true }, journey: { total: 1, done: 1, tests: [SAVED], at: '2026-12-02T22:14:00.000Z', isCurrent: true } })
+  await begin($, seen)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await row(ui, 'checks')).toBe('● Checks 2 checks passed')
+  expect(await row(ui, 'verify')).toBe('● Verify 1 journey passed')
+  expect(await observers(ui)).toBe('ui ✓ api ✓ data ✓')
+  expect(await texts(ui)).toContain('verified')
+  await ui.unmount()
+})
+
+test('a recorded run about code that has since changed is shown grey, with what it found', async ($, on) => {
+  const seen = host(on, () => PASSING, { ...PROJECT, last: { ...RECORD, isCurrent: false }, journey: { total: 1, done: 1, tests: [SAVED], at: '2026-12-02T22:14:00.000Z', isCurrent: false } })
+  await begin($, seen)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await row(ui, 'checks')).toBe('○ Checks stale · 2 checks passed')
+  expect(await row(ui, 'verify')).toBe('○ Verify stale · 1 journey passed')
+  expect(await texts(ui)).not.toContain('verified')
+  // Nothing is current, so nothing takes the card; asked for, the old run is
+  // there to read, and says it is old.
+  expect(await carded(ui)).toBeUndefined()
+  await ui.press({ key: 'stage-verify' })
+  expect(await texts(ui)).toContain('from before the last edit')
+  expect(await texts(ui)).toContain('go to /inventory')
+  await ui.unmount()
+})
+
+test('what is on record never replaces a newer run the pane saw itself', async ($, on) => {
+  const seen = host(on, () => FAILING, { ...PROJECT, last: { ...RECORD, at: '2026-12-02T22:00:00.000Z', isCurrent: true } })
+  await begin($, seen)
+  await $.classic.Stop(STOP)
+  await seen.settle()
+  await $.turn.start({ text: 'again', turnId: 't2' })
+  await seen.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await row(ui, 'checks')).toBe('● Checks 1 of 3 checks failed')
+  await ui.unmount()
+})
+
+test('verify says when the gate asked for a browser run and none has happened', async ($, on) => {
   const seen = host(on, () => UNPROVED)
   await begin($, seen)
   await $.classic.Stop(STOP)
   await seen.settle()
   expect(seen.statuses.at(-1)).toBe('asked to prove it in a browser')
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  const lines = await texts(ui)
-  expect(lines).toContain('● PRE-FLIGHT')
-  expect(lines).toContain('● PROOF')
-  expect(lines).toContain('the app changed and no journey has run — asked to prove it')
-  expect(lines).toContain('○ CLICKER')
+  expect(await row(ui, 'checks')).toBe('● Checks 1 check passed')
+  expect(await row(ui, 'verify')).toBe('● Verify asked for a browser run')
+  expect(await texts(ui)).toContain('not verified yet')
+  expect(await carded(ui)).toBe(VERIFY)
+  expect(await texts(ui)).toContain('The app changed and no journey has run since. Claude was asked for one.')
   await ui.unmount()
 })
 
@@ -373,10 +576,19 @@ test('Claude is told about the stages this project actually has', async ($, on) 
   const composed = await $.prompt.compose({ model: 'm', promptModel: 'm', surfaces: ['terminal'], tools: [], outputStyle: null, traits: [] })
   expect(composed.sections.map(s => s.id)).toEqual(['intro', 'hstack:stages'])
   const text = composed.sections[1]?.text ?? ''
-  expect(text).toMatch(/^hstack is installed\. A pane shows five stages/)
-  expect(text).toMatch(/Pre-flight: when you stop after editing, this project's checks \(lint, typecheck, test:web\)/)
-  expect(text).toMatch(/Map: this project has a code graph\..*It is 6 commits old/)
-  expect(text).toMatch(/run the journey that covers what you changed from apps\/web — `npx playwright test <file> --workers=1`/)
+  // A workflow, in order, that Claude runs itself to close a task.
+  expect(text).toMatch(/^hstack is installed\. A pane shows the person four stages — context, map, checks, verify —/)
+  expect(text).toMatch(/Finish every task that changes code with this workflow, in order, before you report the task done\. Do it without being asked; the person should never have to run any of it\./)
+  // Each step is named as the pane names it, and has one command.
+  expect(text).toMatch(/\n1\. Checks — run `hstack check`\. It runs this project's checks \(lint, typecheck, test:web\) on what you changed this turn\./)
+  expect(text).toMatch(/\n2\. Verify — if you changed app code, drive it in a browser: run the journey that covers the change with `hstack prove <journey file>` \(the journeys live under apps\/web\)\./)
+  // Alone, too: a live run wrote `ls e2e/ && hstack prove … | tail`, which is
+  // not the command hstack approves, and the workflow stopped to ask.
+  expect(text).toMatch(/Run each command exactly as written and alone: nothing before it, nothing appended, no `&&`, pipe or redirect\./)
+  expect(text).toMatch(/Find a journey file with your file tools first, not inside the same command\./)
+  expect(text).toMatch(/\n3\. Report what you changed and what each step showed\./)
+  expect(text).toMatch(/ask the code graph instead of reading many files.*It is 6 commits old/)
+  expect(text).not.toMatch(/pre-flight|clicker|briefing/i)
 })
 
 test('a project with nothing for hstack to do is told nothing', async ($, on) => {
@@ -385,8 +597,10 @@ test('a project with nothing for hstack to do is told nothing', async ($, on) =>
   const composed = await $.prompt.compose({ model: 'm', promptModel: 'm', surfaces: ['terminal'], tools: [], outputStyle: null, traits: [] })
   expect(composed.sections.map(s => s.id)).toEqual(['intro'])
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await texts(ui)).toContain('graphify is not installed')
-  expect(await texts(ui)).toContain('no Playwright here')
+  expect(await row(ui, 'map')).toBe('○ Map not consulted · graphify is not installed')
+  expect(await row(ui, 'verify')).toBe('○ Verify no Playwright here')
+  // No browser suite, so no observers to wait on.
+  expect(await observers(ui)).toBe('')
   await ui.unmount()
 })
 
@@ -395,61 +609,130 @@ test('an answer about the project with pieces missing costs a detail, not the pa
   const seen = host(on, () => PASSING, { paused: false })
   await begin($, seen)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await texts(ui)).filter(l => /^[○●◐] [A-Z-]+$/.test(l)).length).toBe(5)
+  for (const id of ['context', 'map', 'checks', 'verify']) {
+    expect((await row(ui, id)).length > 0).toBe(true)
+    // And each can be put in the card with nothing known about it.
+    await ui.press({ key: `stage-${id}` })
+    expect(await carded(ui)).toBeDefined()
+  }
   await ui.unmount()
 })
 
-test('the buttons run the checks and pause the gate', async ($, on) => {
+test('there is nothing for the person to run: the pane has no run buttons', async ($, on) => {
+  // Someone pressing "run journeys" out of nowhere has no task to verify.
+  // Only the agent that just changed something knows what covers it.
   const seen = host(on, () => PASSING)
   await begin($, seen)
-
-  for (const surface of ['terminal', 'desktop'] as const) {
+  await $.classic.Stop(STOP)
+  await seen.settle()
+  for (const surface of SURFACES) {
     const ui = await $.ui.mount({ ...PANE, surface })
+    for (const key of ['run', 'all', 'journeys', 'pause']) expect(await ui.find({ key })).toBeUndefined()
+    // Pressing every stage starts nothing either.
     const before = seen.spawned.length
-    await ui.press({ key: 'all' })
-    expect(seen.spawned[before]?.argv.slice(2)).toEqual(['verify', '--all', '--ndjson'])
-    await ui.press({ key: 'run' })
-    expect(seen.spawned[before + 1]?.argv.slice(2)).toEqual(['verify', '--ndjson'])
-
-    await ui.press({ key: 'pause' })
-    expect(seen.ran.at(-1)?.slice(2)).toEqual(['pause'])
-    expect((await ui.find({ key: 'pause' }))?.text).toBe('Resume gate')
-    expect(seen.statuses.at(-1)).toBe('gate paused')
-
-    await ui.press({ key: 'pause' })
-    expect(seen.ran.at(-1)?.slice(2)).toEqual(['resume'])
-    expect((await ui.find({ key: 'pause' }))?.text).toBe('Pause gate')
+    for (const id of ['context', 'map', 'checks', 'verify']) await ui.press({ key: `stage-${id}` })
+    await seen.settle()
+    expect(seen.spawned.length).toBe(before)
     await ui.unmount()
   }
+})
+
+async function claudeChecks($: Engine, on: On, command: string) {
+  const seen = host(on, () => PASSING)
+  await begin($, seen)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+
+  // The command is started and held open, as a real one is while it runs.
+  let finish = () => {}
+  seen.hold.until = new Promise<void>(resolve => {
+    finish = resolve
+  })
+  const running = $.tool.call({ tool: 'Bash', command })
+  await seen.settle()
+  expect(await row(ui, 'checks')).toBe('◐ Checks checking what this turn changed')
+  expect(await texts(ui)).toContain('checking')
+  expect(await carded(ui)).toBe(CHECKS)
+  expect(seen.opened).toEqual(['hstack'])
+
+  // It finishes; what it found is on the engine's record.
+  seen.answers.project = JSON.stringify({ ...PROJECT, last: { ...RECORD, at: '2099-01-01T00:00:00.000Z', isCurrent: true } })
+  finish()
+  await running
+  await seen.settle()
+  expect(await row(ui, 'checks')).toBe('● Checks 2 checks passed')
+  expect(await texts(ui)).toContain('✓ lint')
+  // Nothing was started by the pane: the run was Claude's.
+  expect(seen.spawned.length).toBe(0)
+  await ui.unmount()
+}
+
+test('when Claude runs the checks itself, the stage shows them running and then what they found', async ($, on) => {
+  await claudeChecks($, on, 'hstack check')
+})
+
+test('the command still answers to the name it had before the stage was called Checks', async ($, on) => {
+  await claudeChecks($, on, 'hstack verify')
+})
+
+test('journeys that pass by catching a false claim are not drawn as failed', async ($, on) => {
+  // hstack's own fixture tests: each makes a channel object on purpose and
+  // passes because it did. Nine of those once read `api ✗ · data ✗`.
+  const caught = {
+    ...SAVED, id: 'c', title: 'the wire says 500: only the api channel objects',
+    proof: {
+      api: { calls: 2, serverErrors: 1, asserted: [{ method: 'POST', expected: 201, actual: 500, url: '/api/items?fail=1', ok: false }] },
+      data: { reads: [{ method: 'GET', path: '/api/items/2', status: 404 }], stored: [{ path: '/api/items/2', status: 404, ok: false }] },
+    },
+  }
+  const stream = ndjson(
+    { ...PLAN, unavailable: [], notes: [], checks: [{ name: 'fixture', kind: 'e2e', command: 'playwright test' }] },
+    { t: 'journey', name: 'fixture', total: 2, done: 1, test: SAVED },
+    { t: 'journey', name: 'fixture', total: 2, done: 2, test: caught },
+    { t: 'end', name: 'fixture', state: 'passed', ms: 900, tail: [], summary: '2 passed' },
+    { t: 'done', action: 'pass', ok: true, failed: [], known: [], ms: 900, proof: { state: 'passed' } },
+  )
+  const seen = host(on, () => stream)
+  await begin($, seen)
+  await $.classic.Stop(STOP)
+  await seen.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await row(ui, 'verify')).toBe('● Verify 2 journeys passed')
+  expect(await observers(ui)).toBe('ui ✓ api ✓ data ✓')
+  expect(await texts(ui)).toContain('verified')
+  // The card is on the newest journey: the one that caught its false claim.
+  const lines = await texts(ui)
+  expect(lines).toContain('1 false claim caught, as the test meant · 2 calls · 1 server error')
+  expect(lines.some(l => l.startsWith('✗'))).toBe(false)
+  await ui.unmount()
 })
 
 test('while paused, the end of a turn starts nothing', async ($, on) => {
   const seen = host(on, () => FAILING)
   await begin($, seen)
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  await ui.press({ key: 'pause' })
+  await $.command.run({ ...COMMAND, args: 'pause' })
+  expect(seen.ran.at(-1)?.slice(2)).toEqual(['pause'])
+  expect(seen.statuses.at(-1)).toBe('gate paused')
   await $.classic.Stop(STOP)
   await seen.settle()
   expect(seen.spawned.length).toBe(0)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await row(ui, 'checks')).toBe('○ Checks gate paused')
   expect(await texts(ui)).toContain('gate paused')
   await ui.unmount()
+
+  await $.command.run({ ...COMMAND, args: ' Resume ' })
+  expect(seen.ran.at(-1)?.slice(2)).toEqual(['resume'])
 })
 
-test('/hstack opens the pane, runs the checks or the journeys, and pauses the gate', async ($, on) => {
+test('/hstack opens the pane; it runs nothing', async ($, on) => {
   const seen = host(on, () => PASSING)
   await begin($, seen)
-
   expect((await $.command.run({ ...COMMAND, args: '' })).text).toBe('Pane opened.')
   expect(seen.opened).toEqual(['hstack'])
-  await $.command.run({ ...COMMAND, args: 'all' })
+  // The words that used to start a run now only open the pane.
+  for (const word of ['run', 'all', 'journeys']) expect((await $.command.run({ ...COMMAND, args: word })).text).toBe('Pane opened.')
   await seen.settle()
-  expect(seen.spawned.at(-1)?.argv.slice(2)).toEqual(['verify', '--all', '--ndjson'])
-  expect((await $.command.run({ ...COMMAND, args: 'journeys' })).text).toBe('Running the Playwright journeys.')
-  await seen.settle()
-  expect(seen.spawned.at(-1)?.argv.slice(2)).toEqual(['verify', '--kind', 'e2e', '--ndjson'])
-  await $.command.run({ ...COMMAND, args: ' Pause ' })
-  expect(seen.ran.at(-1)?.slice(2)).toEqual(['pause'])
-  expect(seen.statuses.at(-1)).toBe('gate paused')
+  expect(seen.spawned.length).toBe(0)
 })
 
 test('an engine that cannot start says so instead of drawing nothing', async ($, on) => {
@@ -471,8 +754,211 @@ test('an engine that cannot start says so instead of drawing nothing', async ($,
   await clock.settle()
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  const lines = await texts(ui)
-  expect(lines).toContain('● PRE-FLIGHT')
-  expect(lines).toContain('hstack could not start its engine. It needs Node 18 or newer on PATH.')
+  expect(await row(ui, 'checks')).toBe('● Checks the engine could not start')
+  expect(await texts(ui)).toContain('failing')
+  expect(await carded(ui)).toBe(CHECKS)
+  expect(await texts(ui)).toContain('hstack could not start its engine. It needs Node 18 or newer on PATH.')
+  await ui.unmount()
+})
+
+test('the screens are one press away: the journey opens in the browser, on the step that was pressed', async ($, on) => {
+  const stream = ndjson(
+    { ...PLAN, unavailable: [], notes: [], checks: [{ name: 'e2e:web', kind: 'e2e', command: 'playwright test' }] },
+    { t: 'journey', name: 'e2e:web', total: 1, done: 1, test: SAVED },
+    { t: 'end', name: 'e2e:web', state: 'passed', ms: 900, tail: [], summary: '1 passed' },
+    { t: 'done', action: 'pass', ok: true, failed: [], known: [], ms: 900, proof: { state: 'passed' } },
+  )
+  const seen = host(on, () => stream)
+  await begin($, seen)
+  await $.classic.Stop(STOP)
+  await seen.settle()
+  const viewed = () => seen.ran.filter(argv => argv.includes('view')).map(argv => argv.slice(2))
+
+  for (const surface of SURFACES) {
+    const before = viewed().length
+    const ui = await $.ui.mount({ ...PANE, surface })
+    await seen.settle()
+    // Nothing is drawn of the page itself, and nothing is asked for until
+    // the person asks: a terminal's characters are no place for a picture.
+    expect(await ui.find({ key: 'screen' })).toBeUndefined()
+    expect(viewed().length).toBe(before)
+
+    // The whole journey, from the line that says a screen was recorded.
+    expect((await ui.find({ key: 'screen-a' }))?.text).toBe('view the screens ↗')
+    await ui.press({ key: 'screen-a' })
+    expect(viewed().at(-1)).toEqual(['view', '--open', '--test', 'a'])
+
+    // Or from a step: the page opens on the screen that step left.
+    expect((await ui.find({ key: 'step-a-2' }))?.text.replace(/\s+/g, ' ').trim()).toBe('2 click "Save"')
+    await ui.press({ key: 'step-a-2' })
+    expect(viewed().at(-1)).toEqual(['view', '--open', '--test', 'a', '--step', '2'])
+    await ui.unmount()
+  }
+})
+
+test('the context window is a bar at the top of the pane, and follows the session', async ($, on) => {
+  const seen = host(on, () => PASSING)
+  await begin($, seen)
+  const bar = async (ui: Drawing) => {
+    const all = await texts(ui)
+    const at = all.indexOf('context ')
+    return at < 0 ? undefined : { filled: all[at + 1]?.length ?? 0, empty: all[at + 2]?.length ?? 0, figures: all[at + 3] }
+  }
+
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    const drawn = await bar(ui)
+    expect(drawn?.figures).toBe(' 34% · 68k of 200k')
+    // A third of the way along, in whatever room the figures leave.
+    expect(drawn !== undefined && Math.abs(drawn.filled / (drawn.filled + drawn.empty) - 0.34) < 0.03).toBe(true)
+    expect(drawn !== undefined && 'context '.length + drawn.filled + drawn.empty + ' 34% · 68k of 200k'.length).toBe(60)
+    await ui.unmount()
+  }
+
+  // The window fills as the turn goes; the bar is read again when it ends.
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  Object.assign(seen.context, { tokens: 1_840_000, window: 2_000_000, percent: 92 })
+  await $.turn.complete({ turnId: 't1', answer: 'done', durationMs: 1200, isAborted: false, reason: 'answer' })
+  await seen.settle()
+  expect((await bar(ui))?.figures).toBe(' 92% · 1.8M of 2M')
+  await ui.unmount()
+
+  // A pane too narrow for the figures keeps the bar and the percentage.
+  const narrow = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: 30 }, surface: 'terminal' })
+  expect((await bar(narrow))?.figures).toBe(' 92%')
+  await narrow.unmount()
+})
+
+test('no reading of the context window, no bar', async ($, on) => {
+  const seen = host(on, () => PASSING)
+  Object.assign(seen.context, { tokens: undefined, percent: undefined })
+  await begin($, seen)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await texts(ui)).not.toContain('context ')
+  await ui.unmount()
+})
+
+test('the pane takes the whole window on a press', async ($, on) => {
+  const stream = ndjson(
+    { ...PLAN, unavailable: [], notes: [], checks: [{ name: 'e2e:web', kind: 'e2e', command: 'playwright test' }] },
+    { t: 'journey', name: 'e2e:web', total: 1, done: 1, test: SAVED },
+    { t: 'end', name: 'e2e:web', state: 'passed', ms: 900, tail: [], summary: '1 passed' },
+    { t: 'done', action: 'pass', ok: true, failed: [], known: [], ms: 900, proof: { state: 'passed' } },
+  )
+  const seen = host(on, () => stream)
+  await begin($, seen)
+  await $.command.run({ ...COMMAND, args: '' })
+  await $.classic.Stop(STOP)
+  await seen.settle()
+  // Opened by a run or by /hstack, it takes the dock: its width there is the
+  // person's to drag, and nothing is asked of it.
+  expect(seen.opens.every(o => o.columns === undefined && o.placement === undefined)).toBe(true)
+
+  const docked = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await docked.find({ key: 'full' }))?.text).toBe('full window')
+  await docked.press({ key: 'full' })
+  expect(seen.opens.at(-1)).toEqual({ placement: 'full' })
+  await docked.unmount()
+
+  // Seated so, the pane is laid out for the window: the stages in a rail,
+  // the card filling the rest, with the journey in it.
+  const whole = await $.ui.mount({ ...PANE, props: { ...PANE.props, placement: 'full', bodyColumns: 180, scroll: { offset: 0, bodyRows: 50 } }, surface: 'terminal' })
+  expect(await carded(whole)).toBe(VERIFY)
+  expect(await whole.find({ key: 'full' })).toBeUndefined()
+  // The engine's own row names the pane there and says how to leave.
+  expect(await texts(whole)).not.toContain('hstack')
+  expect(await row(whole, 'verify')).toBe('● Verify 1 journey passed')
+  expect((await whole.find({ key: 'screen-a' }))?.text).toBe('view the screens ↗')
+  await whole.unmount()
+})
+
+test('with the whole window the card fills it, whatever has or has not happened', async ($, on) => {
+  const seen = host(on, () => PASSING)
+  await begin($, seen)
+  // Nothing has run: docked, there is no card. The first full-window layout
+  // kept that — four rows in the corner of an empty screen.
+  const whole = await $.ui.mount({ ...PANE, props: { ...PANE.props, placement: 'full', bodyColumns: 200, scroll: { offset: 0, bodyRows: 56 } }, surface: 'terminal' })
+  expect(await carded(whole)).toBe(CONTEXT)
+  expect((await whole.find({ key: 'file-1' }))?.text).toBe('CLAUDE.md')
+  // The bar runs the width of the window, with the verdict's place at its end.
+  const all = await texts(whole)
+  const at = all.indexOf('context ')
+  expect('context '.length + (all[at + 1]?.length ?? 0) + (all[at + 2]?.length ?? 0) + (all[at + 3]?.length ?? 0)).toBe(200)
+  // Another stage takes the card, as docked; pressing the one shown falls
+  // back to the context rather than to nothing.
+  await whole.press({ key: 'stage-checks' })
+  expect(await carded(whole)).toBe(CHECKS)
+  await whole.press({ key: 'stage-checks' })
+  expect(await carded(whole)).toBe(CONTEXT)
+  await whole.unmount()
+
+  // A window too narrow to divide is drawn as the dock is: one column.
+  const slim = await $.ui.mount({ ...PANE, props: { ...PANE.props, placement: 'full', bodyColumns: 80, scroll: { offset: 0, bodyRows: 40 } }, surface: 'terminal' })
+  expect(await row(slim, 'context')).toBe('● Context 2 instruction files')
+  await slim.unmount()
+})
+
+test('an instruction file is edited where it is listed, and saved only if it is still the file that was opened', async ($, on) => {
+  const seen = host(on, () => PASSING)
+  await begin($, seen)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'stage-context' })
+  expect(await texts(ui)).toContain('press one to edit it here')
+
+  // Pressed, a file opens in the card: its text, in a field.
+  await ui.press({ key: 'file-1' })
+  expect(await texts(ui)).toContain('CLAUDE.md')
+  expect(await ui.find({ key: 'editor' })).toBeDefined()
+  expect(await ui.find({ key: 'file-0' })).toBeUndefined()
+  expect(seen.written).toEqual([])
+
+  // Enter saves what was typed, against the version that was read.
+  await ui.input({ key: 'editor', text: '# Project\n\nUse pnpm.\nNever use npm.\n' })
+  expect(seen.written).toEqual([{ path: '/repo/CLAUDE.md', text: '# Project\n\nUse pnpm.\nNever use npm.\n', ifVersion: 7 }])
+  expect(seen.disk.get('/repo/CLAUDE.md')?.text).toBe('# Project\n\nUse pnpm.\nNever use npm.\n')
+  expect(await texts(ui)).toContain('saved · 5 lines')
+
+  // Something else changes the file — Claude, or another editor. The next
+  // save does not land on top of that change, and says why.
+  seen.disk.set('/repo/CLAUDE.md', { text: 'changed by Claude\n', version: 12 })
+  await ui.input({ key: 'editor', text: 'mine\n' })
+  expect(seen.disk.get('/repo/CLAUDE.md')?.text).toBe('changed by Claude\n')
+  expect(await texts(ui)).toContain('not saved: the file changed on disk since it was opened. Save again to overwrite it.')
+  // Saving again is the decision to overwrite.
+  await ui.input({ key: 'editor', text: 'mine\n' })
+  expect(seen.disk.get('/repo/CLAUDE.md')?.text).toBe('mine\n')
+  expect(await texts(ui)).toContain('saved · 2 lines')
+
+  // A turn starting, or a check failing, does not take the card from
+  // someone who is typing in it.
+  await $.turn.start({ text: 'next', turnId: 't9' })
+  await seen.settle()
+  expect(await ui.find({ key: 'editor' })).toBeDefined()
+
+  // The person's own editor is one press away, and so is the list.
+  await ui.press({ key: 'open-file' })
+  expect(seen.ran.at(-1)).toEqual(['open', '/repo/CLAUDE.md'])
+  await ui.press({ key: 'files' })
+  expect(await ui.find({ key: 'editor' })).toBeUndefined()
+  expect((await ui.find({ key: 'file-0' }))?.text).toBe('~/.claude/CLAUDE.md')
+  await ui.unmount()
+})
+
+test('what was typed and not saved is still there when the file is opened again', async ($, on) => {
+  const seen = host(on, () => PASSING)
+  await begin($, seen)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'stage-context' })
+  await ui.press({ key: 'file-1' })
+  await ui.input({ key: 'editor', text: 'half a thought', kind: 'change' })
+  expect(seen.written).toEqual([])
+  await ui.press({ key: 'files' })
+  await ui.press({ key: 'file-1' })
+  expect(await texts(ui)).toContain('unsaved changes from before are still here')
+  // A file that cannot be read says so and opens nothing.
+  seen.disk.delete('/Users/someone/.claude/CLAUDE.md')
+  await ui.press({ key: 'files' })
+  await ui.press({ key: 'file-0' })
+  expect(await ui.find({ key: 'editor' })).toBeUndefined()
   await ui.unmount()
 })

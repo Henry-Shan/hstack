@@ -5,7 +5,7 @@ import('../lib/cli.mjs')
   .then((cli) => cli.main(process.argv.slice(2)))
   .then((code) => { process.exitCode = code; })
   .catch((err) => {
-    const hook = ['gate', 'snapshot'].includes(process.argv[2]);
+    const hook = ['gate', 'snapshot', 'session-start', 'allow'].includes(process.argv[2]);
     process.stderr.write(`hstack: ${err && err.stack ? err.stack : err}\n`);
     process.exitCode = hook ? 0 : 2;
   });
