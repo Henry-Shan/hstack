@@ -7,7 +7,7 @@ Tan's setup: nothing is trusted because prose says so.
 It was worked out inside one real project first (eight pull requests, five
 components) and then rebuilt here from scratch to work in any repository.
 
-## What is built — v0.1.0
+## What is built — v0.2.0
 
 | Part | Where | What it is |
 |---|---|---|
@@ -16,6 +16,12 @@ components) and then rebuilt here from scratch to work in any repository.
 | Pane | `hooks/register.tsx` | the run drawn live, with buttons and `/hstack` |
 | Skills | `skills/` | `verify`, `map`, `prove` |
 | Fixture | `templates/` | the three-channel Playwright fixture, and a self-test for it |
+| Journeys | `lib/pw-reporter.cjs`, `lib/journey.mjs` | a Playwright run as tests and steps, for the pane |
+
+0.2.0 added the last row and redrew the pane as the five stages the whole
+thing started from — briefing, map, pre-flight, clicker, proof — always on
+screen, each lit only when Claude does it. It also made the fourth and fifth
+something the gate asks for rather than something a person starts.
 
 ## Decisions, and why
 
@@ -36,6 +42,18 @@ the engine remembers what each check last reported, freezes that at the start
 of a turn, and blocks only on problems that were not there. A failure is
 surfaced once, in the turn that introduced it.
 
+**Proof is asked for, once.** Running a whole browser suite at the end of
+every turn is slow and blunt. Leaving it to the person to press a button is
+the thing this plugin exists to end. So where a project has Playwright, a turn
+that changed the app and ran no journey is sent back to choose and run the one
+that covers its change — and if it stops again without one, it is let go and
+the pane says so.
+
+**hstack checks hstack.** The repository carries a manifest and an
+`.hstack.json` for no other reason. The first time it ran on its own
+half-finished pane it found a render that crashed on incomplete project facts,
+which nobody running test commands by hand had noticed.
+
 **One run, one authority.** The command hook decides, and works without the
 pane. The pane starts the same engine first with `--prerun` so it can draw the
 run; the engine's lock makes the command hook wait for that run and reuse it.
@@ -48,8 +66,8 @@ lists them instead.
 
 ## Verified, and how
 
-- 89 engine tests (`node --test test/`), 7 pane tests on four surfaces
-  (`claude plugin test .`), 8 fixture tests in a real browser
+- 120 engine tests, 15 pane tests on four surfaces and 9 fixture tests in a
+  real browser — all five of hstack's own checks, run with `hstack verify --all`
 - `claude plugin validate .` passes; the pane type-checks with `tsc -p .`
 - a Turborepo monorepo with two Go modules: 14 checks derived with no
   configuration; a real type error blocks
@@ -61,6 +79,14 @@ lists them instead.
   itself conflicts with the check, Claude says so, and the gate lets go
 - the pane in a real terminal at 190 columns: failing, fixed, `/hstack all`,
   `/hstack pause`
+- journeys in a real terminal at 200 columns, against a real Playwright suite:
+  run from the pane, and run by Claude with plain `npx playwright test`
+- the five stages in a real session: all grey but briefing before any work;
+  Claude edited the app, ran the journey unprompted, and stopped, lighting
+  clicker, proof and pre-flight in that order; a question with no edits turned
+  them grey again
+- a real project's credential-free Playwright tests through the reporter, after
+  finding that `CI=1` made that project's suite refuse a running dev server
 
 ## Not verified
 
@@ -70,11 +96,14 @@ lists them instead.
 - the pane staying closed after the person closes it — the test kit cannot
   raise a person's close
 - the pane's hotkeys in a live terminal (the buttons are pressed in tests)
+- the screenshot drawn as a picture: the test terminal has no graphics
+  protocol, so only the link and the fallback text were seen
+- journeys on a Playwright older than 1.63
 
 ## Left to do
 
-1. Commit and publish to `Henry-Shan/hstack`; then install from the marketplace
-   on a clean machine, since everything so far loaded from this folder
+1. Published at `Henry-Shan/hstack`; an install picks up a new version with
+   `claude plugin update hstack@hstack` and a restart
 2. An icon, which the plugin directory asks for
 3. The project it started in still carries its own copies of the engine;
    moving it onto the plugin is optional and is the real test of decoupling

@@ -52,46 +52,75 @@ animation.
 
 ## The layout
 
-As drawn, from a live session at 190 columns. Running:
+Five stages, always on screen, from a live session at 200 columns. Before
+any work:
 
 ```
-CHECKS 1/3
-✓ lint                                 1.2s
-› typecheck
-· test:web
-r: Re-run  a: Run all  p: Pause gate
+● BRIEFING CLAUDE.md, ~/.claude/CLAUDE.md
+○ MAP no graph yet
+○ PRE-FLIGHT runs when a turn leaves edits · lint
+○ CLICKER no browser run this turn
+○ PROOF nothing proved this turn
 ```
 
-Failed — passes and known failures first, the failure and the verdict last:
+After Claude edited the app, ran the journey itself, and stopped:
 
 ```
-CHECKS                                  12s
-✓ test:web                             9.1s
-~ lint — already failing              11.2s
-✗ typecheck                            3.4s
-  lib/badge.tsx(14,3): error TS2322: Type
-  'string' is not assignable to type 'number'.
-1 check failed — sent back to be fixed (attempt 1 of 3)
-r: Re-run  a: Run all  p: Pause gate
+● BRIEFING CLAUDE.md, ~/.claude/CLAUDE.md
+○ MAP no graph yet
+● PRE-FLIGHT 1 check passed · 0.3s
+  ✓ lint npm run lint                                0.2s
+● CLICKER 1 journey passed
+  ✓ a saved item reaches the screen, the API and th… 0.2s
+      ✓ page.goto('/')
+      ✓ page.getByLabel('Name').fill(name)
+      ✓ page.getByRole('button', { name: 'Save' }).click()
+      ✓ expect(page.getByText(name)).toBeVisible()
+      ✓ api: POST /api/items → 201
+      ✓ data: /api/items/1 is stored
+      ✓ cleanup: remove what this journey created
+● PROOF ui ✓ · api ✓ · data ✓
+  ui   final screen ↗
+  api  ✓ POST /api/items → 201 · 2 calls
+  data ✓ /api/items/1 stored
 ```
 
-Passed, which is most runs and so must be small:
-
-```
-CHECKS                                 0.2s
-✓ 1 check passed
-r: Re-run  a: Run all  p: Pause gate
-```
+- **A hollow dot is a stage that has not happened this turn.** `○` grey, `◐`
+  running, `●` done, in the colour of how it went. A new prompt turns the
+  lights off again. The reason to draw all five all the time is that what a
+  turn skipped is then as visible as what it did.
+- **Grey is not blank.** A stage that did not run this turn says what it found
+  the last time it did — `last: 1 of 3 checks failed — left for you` — so a
+  failure does not vanish because the person typed something else.
+- **Briefing does not go grey between turns.** Instructions are loaded for the
+  session, not done per turn.
+- **A check is one line**: what it is, how it went in its own words —
+  `Tests 1324 passed (1324)` — or the command where it has none, and how long
+  it took. A failure opens underneath. A tick alone does not say whether two
+  tests ran or two thousand.
+- **A step is the test's own line.** Playwright names an action "Click"; the
+  line that made it says what was clicked. The fixture names its own
+  assertions so they read true when they pass: `api: POST /api/items → 201`.
+- **Steps are drawn for the tests worth reading** — any that failed or is
+  still running, and the newest. Forty passing tests are forty lines.
+- **Proof is three observers, not three more steps**: what the screen showed
+  (a link to the screenshot, and the picture where the terminal can draw one),
+  what was asserted about the wire, what was read back from the store. A
+  channel nobody asserted says so: `none asserted`, `nothing read back`.
+- **Proof also says when it was asked for and has not happened**: `the app
+  changed and no journey has run — asked to prove it`.
 
 `~` is a state the research did not ask for and the first real run did: a
-check that was already failing before the turn and is no worse. It is shown,
-in its own colour and symbol, and it is not the turn's to answer for.
+check that was already failing before the turn and is no worse.
 
 ## What the sources do not cover, decided here
 
-- **A journey's three channels are not drawn yet.** The pane shows checks;
-  journeys run as a check like any other once a project adds them. Nesting the
-  channels under each journey step is the natural next thing to draw.
+- **Passes are not collapsed.** The research says a passing run should be
+  small, and the first version drew it as one line. The person it was built
+  for asked for the opposite — every check, always, with what it ran — and a
+  line per check is still small.
+- **The channels are evidence at the end of a journey, not a row per step.**
+  A step is an action; a channel is what an observer saw of the whole journey.
 - **Redraw on state change only, never on a clock.** No source gives a rate.
   Writes come from job completions — ten over three seconds, not sixty a second
   — so there is nothing to throttle and nothing to flicker.
@@ -112,6 +141,24 @@ The rows come from the engine's own `--ndjson` stream — a `plan`, then a
 `start` and an `end` per check, then `done` — read from a child process the
 pane starts at the end of a turn, not inferred from watching tool calls. The
 pane therefore shows the run that decides the turn, not a second one.
+
+The stages are lit from what Claude does, not from what it is told to do: an
+instruction file as Claude Code loads it, a `graphify` command or a read of the
+graph's report, the engine's stream for pre-flight, the journal of a Playwright
+run for clicker and proof. A new prompt advances a turn counter, and a stage is
+lit when what it shows carries the current turn's number.
+
+Claude is told the stages exist by one section added to its system prompt,
+written from what the project has: no map is mentioned where there is none, no
+browser where there is no Playwright, and nothing at all where hstack has
+nothing to do.
+
+Journeys come from a Playwright reporter (`lib/pw-reporter.cjs`) that writes a
+journal as the suite runs. The engine follows that journal for suites it
+starts and forwards each test as it moves. For a suite Claude starts itself,
+a SessionStart hook has already put the reporter in the environment of every
+command Claude runs; when such a command finishes, the pane asks the engine
+whether there is a run newer than the one it is showing.
 
 The status line never includes the word "hstack": the engine labels the line
 with the plugin's name already, and the first live run read

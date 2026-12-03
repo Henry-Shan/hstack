@@ -1,0 +1,8 @@
+{
+  "checks": [
+    { "name": "pane", "run": "claude plugin test .", "paths": ["hooks", "types"] },
+    { "name": "validate", "run": "claude plugin validate .", "paths": [".claude-plugin", "hooks", "skills", "types", "bin"] },
+    { "name": "fixture", "run": "npx playwright test --config templates/selftest/playwright.config.ts", "paths": ["templates", "lib/pw-reporter.cjs"] }
+  ],
+  "proof": false
+}

@@ -130,3 +130,64 @@ test('against a baseline: nothing new is known, and a second identical problem i
   assert.equal(unknown.state, 'failed', 'no record for this check: everything counts');
   assert.deepEqual(signatureOf(problemsOf('a.js(1,1): error E\na.js(2,2): error E')), { 'a.js(#,#): error E': 2 });
 });
+
+// ───────────────────────────────────────────────────────── summaries, journeys
+
+test('summaryOf finds the line that says how a run went', async () => {
+  const { summaryOf } = await import('../lib/run.mjs');
+  assert.equal(summaryOf(' Test Files  1 failed | 156 passed (157)\n      Tests  3 failed | 1324 passed (1327)\n   Duration  23.22s (tests 40.65s)\n'), 'Tests 3 failed | 1324 passed (1327)');
+  assert.equal(summaryOf('client:lint: ✖ 223 problems (42 errors, 181 warnings)\n Tasks:    2 successful, 4 total\n'), '✖ 223 problems (42 errors, 181 warnings)');
+  assert.equal(summaryOf('...\n5 passed in 0.12s\n'), '5 passed in 0.12s');
+  assert.equal(summaryOf('ok  \texample.com/svc\t0.289s\n'), 'ok example.com/svc 0.289s');
+  assert.equal(summaryOf('ℹ tests 117\nℹ suites 0\nℹ pass 115\nℹ fail 2\nℹ duration_ms 13000\n'), '2 failed, 115 passed (117)');
+  assert.equal(summaryOf('compiled\n'), undefined);
+});
+
+test('a passing check keeps its summary, so a tick says how much passed', async () => {
+  const [r] = await runChecks([{ name: 't', argv: node('console.log("Tests  12 passed (12)")') }], { root: dir() });
+  assert.deepEqual([r.state, r.summary, r.tail], ['passed', 'Tests 12 passed (12)', []]);
+});
+
+test('a journey check reports each test as it moves, and carries the folded run', async () => {
+  // Stands in for Playwright: writes what the reporter would, to the journal
+  // it was pointed at, then fails as a suite with a failing test does.
+  const fake = `
+    const fs = require('fs');
+    const out = (e) => fs.appendFileSync(process.env.HSTACK_JOURNAL, JSON.stringify(e) + '\\n');
+    if (!process.env.PW_TEST_REPORTER.endsWith('pw-reporter.cjs')) process.exit(9);
+    out({ j: 'begin', total: 2 });
+    out({ j: 'test', id: 'a', title: 'saves' });
+    out({ j: 'step', id: 'a', n: 1, title: 'Click', src: "page.getByRole('button').click()", kind: 'pw:api', depth: 0 });
+    out({ j: 'stepEnd', id: 'a', n: 1, ms: 3 });
+    out({ j: 'testEnd', id: 'a', status: 'passed', ms: 20, screen: '/tmp/s.png' });
+    setTimeout(() => {
+      out({ j: 'test', id: 'b', title: 'breaks' });
+      out({ j: 'testEnd', id: 'b', status: 'failed', ms: 9, error: 'Expected: 201 · Received: 500' });
+      out({ j: 'end', status: 'failed', ms: 40 });
+      console.log('  1 failed'); process.exit(1);
+    }, 450);`;
+  const events = [];
+  const [r] = await runChecks([{ name: 'e2e', kind: 'e2e', argv: node(fake) }], { root: dir(), onEvent: (e) => events.push(e) });
+  assert.equal(r.state, 'failed');
+  assert.equal(r.summary, '1 failed, 1 passed');
+  assert.deepEqual(r.journey.tests.map((t) => [t.title, t.status]), [['saves', 'passed'], ['breaks', 'failed']]);
+  assert.equal(r.journey.tests[0].steps[0].title, "page.getByRole('button').click()");
+  const moved = events.filter((e) => e.t === 'journey');
+  assert.ok(moved.length >= 2, 'reported while it ran, not only at the end');
+  assert.deepEqual(moved[0].test.title, 'saves');
+  assert.equal(events.find((e) => e.t === 'end').summary, '1 failed, 1 passed');
+});
+
+test('a browser suite is not told it is in CI; every other check is', async () => {
+  // CI=1 makes many Playwright configs refuse a dev server that is already up.
+  const seesCI = node('process.exit(process.env.CI === undefined ? 0 : 1)');
+  const [journey] = await runChecks([{ name: 'e2e', kind: 'e2e', argv: seesCI }], { root: dir() });
+  assert.equal(journey.state, 'passed', 'no CI in a journey\'s environment');
+  const [lint] = await runChecks([{ name: 'lint', kind: 'lint', argv: seesCI }], { root: dir() });
+  assert.equal(lint.state, 'failed', 'CI=1 everywhere else');
+});
+
+test('a journey check whose reporter never loaded still gives its verdict', async () => {
+  const [r] = await runChecks([{ name: 'e2e', kind: 'e2e', argv: node('console.log("3 passed (1.2s)")') }], { root: dir() });
+  assert.deepEqual([r.state, r.journey, r.summary], ['passed', undefined, '3 passed (1.2s)']);
+});

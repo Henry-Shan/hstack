@@ -1,0 +1,13 @@
+{
+  "name": "hstack",
+  "private": true,
+  "description": "Development manifest. The plugin itself has no runtime dependencies; this is what lets hstack check hstack.",
+  "scripts": {
+    "test": "node --test test/",
+    "typecheck": "tsc -p ."
+  },
+  "devDependencies": {
+    "@playwright/test": "1.63.0",
+    "typescript": "5.9.3"
+  }
+}

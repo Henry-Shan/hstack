@@ -23,7 +23,7 @@ async function save(page: import('@playwright/test').Page, query = '') {
 test('a save that worked: the screen, the wire and the store all agree', async ({ page, api, data }) => {
   const { name, path } = await save(page);
   await expect(page.getByText(name)).toBeVisible();                       // ui
-  api.expectCall('POST', /\/api\/items/, 201);                            // api
+  await api.expectCall('POST', /\/api\/items/, 201);                      // api
   expect(await data.expectStored<{ name: string }>(path)).toMatchObject({ name });   // data
   api.expectNoServerErrors();
   data.trackDelete(path);
@@ -35,21 +35,23 @@ test('teardown removed what the previous journey created', async () => {
 
 test('the screen says saved, the wire says 500: only the api channel objects', async ({ page, api }) => {
   const { name } = await save(page, '?ui=optimistic&server=fail');
+  // The failure named is the status, not "nothing was sent": the assertion
+  // waits for the call to land before judging it.
   await expect(page.getByText(name)).toBeVisible();                       // the screen is fooled
-  expect(() => api.expectCall('POST', /\/api\/items/, 201)).toThrow();
+  await expect(api.expectCall('POST', /\/api\/items/, 201)).rejects.toThrow(/→ 201/);
   expect(() => api.expectNoServerErrors()).toThrow();
 });
 
 test('the wire says 201, nothing was stored: only the data channel objects', async ({ page, api, data }) => {
   const { name, path } = await save(page, '?server=drop');
   await expect(page.getByText(name)).toBeVisible();                       // fooled
-  api.expectCall('POST', /\/api\/items/, 201);                            // fooled
-  await expect(data.expectStored(path)).rejects.toThrow(/should have been stored/);
+  await api.expectCall('POST', /\/api\/items/, 201);                      // fooled
+  await expect(data.expectStored(path)).rejects.toThrow(/data: \/api\/items\/\d+ is stored/);
 });
 
 test('sent and stored, never shown: only the ui channel objects', async ({ page, api, data }) => {
   const { name, path } = await save(page, '?ui=silent');
-  api.expectCall('POST', /\/api\/items/, 201);
+  await api.expectCall('POST', /\/api\/items/, 201);
   await data.expectStored(path);
   await expect(expect(page.getByText(name)).toBeVisible({ timeout: 500 })).rejects.toThrow();
   data.trackDelete(path);
@@ -65,7 +67,7 @@ test('the data channel reads as the app does, not as nobody', async ({ page, dat
 
 test('a call that never happened is objected to, by name', async ({ page, api }) => {
   await page.goto(app.url);
-  expect(() => api.expectCall('DELETE', /\/api\/items/)).toThrow(/no DELETE matching/);
+  await expect(api.expectCall('DELETE', /\/api\/items/, 200, { timeout: 300 })).rejects.toThrow(/api: a DELETE matching .* was sent/);
 });
 
 test('a cleanup that deletes nothing is caught, not reported as clean', async ({ page, data }) => {
@@ -75,4 +77,13 @@ test('a cleanup that deletes nothing is caught, not reported as clean', async ({
   data.trackDelete(path);
   expect(await data.cleanup()).toBe(1);
   expect((await data.get(path)).status).toBe(404);
+});
+
+test('an assertion made straight after the click waits for the call to land', async ({ page, api }) => {
+  await page.goto(app.url);
+  await page.getByLabel('Name').fill(disposable('item'));
+  await page.getByRole('button', { name: 'Save' }).click();
+  // No waitForResponse: the POST is still in flight when this line runs.
+  const call = await api.expectCall('POST', /\/api\/items/, 201);
+  expect(call.status).toBe(201);
 });

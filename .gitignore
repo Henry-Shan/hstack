@@ -4,3 +4,5 @@ node_modules/
 .gstack/
 .impeccable/
 graphify-out/
+test-results/
+playwright-report/

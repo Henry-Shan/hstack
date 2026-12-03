@@ -331,3 +331,66 @@ test('the syntax floor can be switched off, and has nothing to do under --all', 
   const bare = project({ 'server.js': 'x' });
   assert.deepEqual(select(detect(bare, { has: everything }).checks, [], { all: true }).selected, []);
 });
+
+// ───────────────────────────────────────────────────────── Playwright
+
+test('a Playwright suite is found, and waits to be asked for', () => {
+  const root = project({
+    'package.json': pkg({ scripts: { lint: 'eslint .' } }),
+    'playwright.config.ts': 'export default {}',
+    'node_modules/.bin/playwright': '',
+  });
+  const { checks } = derived(root);
+  const e2e = checks.find((c) => c.name === 'e2e');
+  assert.deepEqual([e2e.kind, e2e.demand, e2e.argv.slice(1)], ['e2e', true, ['test', '--workers=1']]);
+  assert.equal(e2e.source, 'playwright.config.ts');
+  const picked = (opts) => names(select(checks, ['src/a.ts'], opts).selected);
+  assert.deepEqual(picked({}), ['lint'], 'an ordinary run does not start a browser');
+  assert.deepEqual(picked({ all: true }), ['lint', 'e2e']);
+  assert.deepEqual(picked({ kind: 'e2e' }), ['e2e']);
+  assert.deepEqual(picked({ only: ['e2e'] }), ['e2e']);
+});
+
+test('Playwright configured but not installed is said, not attempted', () => {
+  const root = project({ 'package.json': pkg(), 'playwright.config.js': '' });
+  const { checks, unavailable } = derived(root);
+  assert.deepEqual(checks, []);
+  assert.deepEqual([unavailable[0].name, unavailable[0].why], ['e2e', 'Playwright is configured but not installed here']);
+});
+
+test('runAtGate promotes a suite; a configured Playwright command is a journey too', () => {
+  const root = project({
+    'package.json': pkg(),
+    'apps/web/package.json': { name: 'web' },
+    'playwright.config.ts': '',
+    'node_modules/.bin/playwright': '',
+    '.hstack.json': { runAtGate: ['e2e'], checks: [{ name: 'journeys', run: 'npx playwright test features/ --workers=1', cwd: 'apps/web' }] },
+  });
+  const { checks } = derived(root);
+  assert.equal(checks.find((c) => c.name === 'e2e').demand, undefined, 'named in runAtGate, so it runs with the rest');
+  const journeys = checks.find((c) => c.name === 'journeys');
+  assert.deepEqual([journeys.kind, journeys.demand], ['e2e', undefined], 'asked for by name: it is a journey, and it is not on demand');
+  assert.deepEqual(names(select(checks, ['apps/web/x.ts']).selected), ['e2e', 'journeys']);
+});
+
+test('asking for a kind the project does not have says so', () => {
+  const r = select(detect(project({ 'package.json': pkg({ scripts: { lint: 'x' } }) }), { has: everything }).checks, [], { kind: 'e2e' });
+  assert.deepEqual([r.selected, r.reason], [[], 'this project has no e2e checks']);
+});
+
+test('a manifest that does not parse is reported', () => {
+  const r = detect(project({ 'package.json': '{ "name": "x", ' }), { has: everything });
+  assert.match(r.notes[0], /package\.json is not valid JSON/);
+});
+
+test('a check that names its paths runs for them even when they are documentation', () => {
+  const root = project({
+    'package.json': pkg({ scripts: { lint: 'eslint .' } }),
+    '.hstack.json': { checks: [{ name: 'validate', run: 'claude plugin validate .', paths: ['skills'] }] },
+  });
+  const { checks } = derived(root);
+  const hit = (...files) => names(select(checks, files).selected);
+  assert.deepEqual(hit('skills/verify/SKILL.md'), ['validate'], 'named paths are meant');
+  assert.deepEqual(hit('README.md'), [], 'a README still runs nothing');
+  assert.deepEqual(hit('docs/guide.md', 'src/a.ts'), ['lint'], 'and derived checks still ignore prose');
+});

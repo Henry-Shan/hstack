@@ -31,6 +31,9 @@ import { randomUUID } from 'node:crypto';
 export const DISPOSABLE_PREFIX = '__e2e_disposable_';
 export const disposable = (label: string) => `${DISPOSABLE_PREFIX}${label}_${randomUUID().slice(0, 8)}`;
 
+/** A URL without its origin: what is worth reading in a report. */
+const pathOf = (url: string) => { try { const u = new URL(url); return u.pathname + u.search; } catch { return url; } };
+
 // ─────────────────────────────────────────────────────────── channel: api
 
 export interface SeenCall {
@@ -45,10 +48,24 @@ export interface SeenCall {
 const FORWARD = (process.env.PROVE_FORWARD_HEADERS || '')
   .split(',').map((h) => h.trim().toLowerCase()).filter(Boolean);
 
+/** One thing a journey asserted about the wire, kept for the record of the run. */
+export interface AssertedCall {
+  method: string;
+  pattern: string;
+  expected: number;
+  /** The status that came back, or null when no such call was sent at all. */
+  actual: number | null;
+  url?: string;
+  ok: boolean;
+}
+
 export class ApiRecorder {
   readonly calls: SeenCall[] = [];
+  /** What was asserted, pass or fail — the pane shows these beside the steps. */
+  readonly asserted: AssertedCall[] = [];
+  noServerErrors: boolean | null = null;
 
-  constructor(page: Page) {
+  constructor(private readonly page: Page) {
     page.on('response', (r) => {
       const req = r.request();
       const sent = req.headers();
@@ -63,12 +80,29 @@ export class ApiRecorder {
     return this.calls.filter((c) => c.method === method && pattern.test(c.url));
   }
 
-  /** Assert at least one matching call, and that the last one had this status. */
-  expectCall(method: string, pattern: RegExp, status = 200): SeenCall {
+  /**
+   * Assert at least one matching call, and that the last one had this status.
+   *
+   * Waits for the call to land, up to `timeout`. A journey usually asserts
+   * right after the click that causes the request, and a check that only
+   * looked at what had already come back would race the response: it reported
+   * "no POST was sent" for a POST that answered 500 a moment later, which is
+   * the wrong failure and hides the real one.
+   */
+  async expectCall(method: string, pattern: RegExp, status = 200, { timeout = 5000 } = {}): Promise<SeenCall> {
+    const deadline = Date.now() + timeout;
+    while (!this.matching(method, pattern).length && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
     const hits = this.matching(method, pattern);
-    expect(hits, `no ${method} matching ${pattern} was sent`).not.toHaveLength(0);
     const last = hits[hits.length - 1];
-    expect(last.status, `${method} ${last.url}`).toBe(status);
+    // Recorded before it is asserted, so a failure is in the record too.
+    this.asserted.push({
+      method, pattern: pattern.source, expected: status,
+      actual: last ? last.status : null, url: last?.url, ok: Boolean(last) && last.status === status,
+    });
+    // The messages double as the step's name in a report, so they are written
+    // to read true when the assertion passes: "api: POST /items → 201".
+    expect(hits, `api: a ${method} matching ${pattern} was sent`).not.toHaveLength(0);
+    expect(last.status, `api: ${method} ${pathOf(last.url)} → ${status}`).toBe(status);
     return last;
   }
 
@@ -79,7 +113,8 @@ export class ApiRecorder {
    */
   expectNoServerErrors(): void {
     const bad = this.calls.filter((c) => c.status >= 500);
-    expect(bad.map((c) => `${c.status} ${c.method} ${c.url}`)).toEqual([]);
+    this.noServerErrors = bad.length === 0;
+    expect(bad.map((c) => `${c.status} ${c.method} ${c.url}`), 'api: no call answered with a server error').toEqual([]);
   }
 
   /** How the app last identified itself to this origin, for the data channel to reuse. */
@@ -102,6 +137,11 @@ export interface Read<T = unknown> {
 
 export class DataReader {
   private readonly undo: Array<{ what: string; run: () => Promise<void> }> = [];
+  /** Every read-back the journey made, with the status it got. */
+  readonly reads: Array<{ method: string; path: string; status: number }> = [];
+  /** Every "this should be stored" the journey asserted, pass or fail. */
+  readonly stored: Array<{ path: string; status: number; ok: boolean }> = [];
+  private cleaning = false;
 
   constructor(private readonly page: Page, private readonly api: ApiRecorder) {}
 
@@ -117,6 +157,8 @@ export class DataReader {
     const text = await res.text();
     let parsed: unknown = text;
     try { parsed = JSON.parse(text); } catch { /* not JSON: keep the text */ }
+    // Teardown's own requests are housekeeping, not evidence.
+    if (!this.cleaning) this.reads.push({ method, path, status: res.status() });
     return { status: res.status(), ok: res.ok(), body: parsed as T };
   }
 
@@ -128,7 +170,8 @@ export class DataReader {
   /** Read it back and fail, naming the status, if it is not there. */
   async expectStored<T = unknown>(path: string): Promise<T> {
     const res = await this.get<T>(path);
-    expect(res.status, `GET ${path} — the record should have been stored`).toBe(200);
+    this.stored.push({ path, status: res.status, ok: res.status === 200 });
+    expect(res.status, `data: ${path} is stored`).toBe(200);
     return res.body;
   }
 
@@ -165,14 +208,21 @@ export class DataReader {
     this.track(path, () => this.delete(path), async () => (await this.get(path)).status === 404);
   }
 
+  /** How many removals are waiting for teardown. */
+  get pending(): number {
+    return this.undo.length;
+  }
+
   /** Run every tracked removal. Returns how many ran; throws naming any that failed. */
   async cleanup(): Promise<number> {
     const failed: string[] = [];
     let ran = 0;
+    this.cleaning = true;
     while (this.undo.length) {
       const step = this.undo.pop()!;
       try { await step.run(); ran += 1; } catch (err) { failed.push(`${step.what}: ${(err as Error).message}`); }
     }
+    this.cleaning = false;
     if (failed.length) throw new Error(`cleanup left ${failed.length} thing(s) behind — ${failed.join('; ')}`);
     return ran;
   }
@@ -183,15 +233,41 @@ export class DataReader {
 // The second fixture argument is named `provide`, not Playwright's
 // conventional `use`. The parameter is positional so the name is free, and
 // `use` trips react-hooks/rules-of-hooks in projects that lint their tests.
-export const test = base.extend<{ api: ApiRecorder; data: DataReader }>({
+export const test = base.extend<{ api: ApiRecorder; data: DataReader; proof: void }>({
   api: async ({ page }, provide) => {
     await provide(new ApiRecorder(page));
   },
   data: async ({ page, api }, provide) => {
     const data = new DataReader(page, api);
     await provide(data);
-    await data.cleanup();
+    // Named, so the report shows that cleanup happened and whether it worked.
+    if (data.pending) await base.step('cleanup: remove what this journey created', () => data.cleanup());
   },
+  // The record of the run: what the screen looked like at the end, and what
+  // each channel saw and asserted. Attached to every test, pass or fail, so a
+  // green journey can be looked at rather than taken on trust. It depends on
+  // `api` and `data`, so it is torn down before them — the screenshot is taken
+  // before cleanup removes what the journey made.
+  proof: [async ({ page, api, data }, provide, testInfo) => {
+    await provide();
+    try {
+      const shot = testInfo.outputPath('hstack-screen.png');
+      await base.step('ui: final screen captured', () => page.screenshot({ path: shot }));
+      await testInfo.attach('hstack-screen', { path: shot, contentType: 'image/png' });
+    } catch { /* the page may already be gone; the rest of the record still stands */ }
+    await testInfo.attach('hstack-proof', {
+      contentType: 'application/json',
+      body: JSON.stringify({
+        api: {
+          calls: api.calls.length,
+          serverErrors: api.calls.filter((c) => c.status >= 500).length,
+          noServerErrorsAsserted: api.noServerErrors,
+          asserted: api.asserted.map((a) => ({ ...a, url: a.url ? pathOf(a.url) : undefined })),
+        },
+        data: { reads: data.reads, stored: data.stored },
+      }),
+    });
+  }, { auto: true }],
 });
 
 export { expect };

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -156,4 +156,78 @@ test('list names every check with the command and its origin', () => {
   assert.match(r.out, /from package\.json scripts\.lint/);
   const doc = JSON.parse(hstack(root, ['list', '--json']).out);
   assert.deepEqual(doc.checks.map((c) => c.name), ['lint', 'syntax']);
+});
+
+// ───────────────────────────────────────────────────────── journeys
+
+test('session-start prints nothing, and arms Playwright only through a copy that exists', () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'hstack-env-')));
+  const envFile = join(dir, 'env.sh');
+  const dataDir = join(dir, 'data');
+  const r = spawnSync(process.execPath, [BIN, 'session-start'], {
+    cwd: dir, encoding: 'utf8', input: '{}',
+    env: { ...process.env, CLAUDE_ENV_FILE: envFile, CLAUDE_PLUGIN_DATA: dataDir, PW_TEST_REPORTER: '' },
+  });
+  assert.deepEqual([r.status, r.stdout], [0, ''], 'SessionStart output would be fed to Claude');
+  const line = readFileSync(envFile, 'utf8');
+  assert.match(line, /^\[ -f '.*pw-reporter\.cjs' \] && \[ -z "\$\{PW_TEST_REPORTER:-\}" \] && export PW_TEST_REPORTER='.*data\/pw-reporter\.cjs'\n$/);
+  assert.ok(existsSync(join(dataDir, 'pw-reporter.cjs')), 'the copy the line points at is there');
+
+  // Sourced as Claude's shell would: set when the copy exists, absent when it
+  // is gone — never a path to nothing, which would stop Playwright starting.
+  const sourced = (extra = '') => spawnSync('bash', ['-c', `${extra} . "${envFile}"; printf %s "\${PW_TEST_REPORTER:-unset}"`], { encoding: 'utf8', env: { PATH: process.env.PATH } }).stdout;
+  assert.ok(sourced().endsWith('data/pw-reporter.cjs'));
+  assert.equal(sourced(`rm "${join(dataDir, 'pw-reporter.cjs')}";`), 'unset');
+});
+
+test('session-start leaves a reporter that is already set alone, and needs nothing to exit cleanly', () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'hstack-env-')));
+  const envFile = join(dir, 'env.sh');
+  const taken = spawnSync(process.execPath, [BIN, 'session-start'], {
+    cwd: dir, encoding: 'utf8', input: '{}',
+    env: { ...process.env, CLAUDE_ENV_FILE: envFile, CLAUDE_PLUGIN_DATA: join(dir, 'data'), PW_TEST_REPORTER: '/someone/elses.js' },
+  });
+  assert.equal(taken.status, 0);
+  assert.ok(!existsSync(envFile), 'another tool owns the slot');
+  const bare = spawnSync(process.execPath, [BIN, 'session-start'], { cwd: dir, encoding: 'utf8', input: '', env: { PATH: process.env.PATH } });
+  assert.deepEqual([bare.status, bare.stdout], [0, '']);
+});
+
+test('journeys shows the last Playwright run made outside the engine', () => {
+  const { root } = gated();
+  assert.equal(hstack(root, ['journeys', '--json']).out.trim(), 'null');
+  const journal = join(root, '.git', 'hstack', 'journal.live.ndjson');
+  write(root, {});
+  hstack(root, ['status']);
+  const events = [
+    { j: 'begin', total: 1 },
+    { j: 'test', id: 'a', title: 'a saved item reaches the store' },
+    { j: 'step', id: 'a', n: 1, title: 'api: POST /api/items → 201', kind: 'expect', depth: 0 },
+    { j: 'stepEnd', id: 'a', n: 1, ms: 0, error: 'Expected: 201 · Received: 500' },
+    { j: 'testEnd', id: 'a', status: 'failed', ms: 120, screen: '/tmp/s.png' },
+    { j: 'end', status: 'failed', ms: 300 },
+  ];
+  writeFileSync(journal, events.map((e) => JSON.stringify(e)).join('\n') + '\n');
+  const doc = JSON.parse(hstack(root, ['journeys', '--json']).out);
+  assert.deepEqual([doc.total, doc.summary, doc.tests[0].steps[0].status], [1, '1 failed', 'failed']);
+  const text = hstack(root, ['journeys']);
+  assert.equal(text.code, 1);
+  assert.match(text.out, /✗ a saved item reaches the store/);
+  assert.match(text.out, /✗ api: POST \/api\/items → 201 — Expected: 201 · Received: 500/);
+  assert.match(text.out, /screen: \/tmp\/s\.png/);
+});
+
+test('--version prints the version, as `version` does', () => {
+  const { root } = gated();
+  const flag = hstack(root, ['--version']);
+  assert.match(flag.out.trim(), /^\d+\.\d+\.\d+$/);
+  assert.equal(flag.out, hstack(root, ['version']).out);
+});
+
+test('project names the instruction files in force: the person\'s own, and each one above', () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'hstack-home-')));
+  write(home, { '.claude/CLAUDE.md': 'mine', 'AGENTS.md': 'above', 'work/app/CLAUDE.md': 'project', 'work/app/src/x.js': '1' });
+  const r = spawnSync(process.execPath, [BIN, 'project'], { cwd: join(home, 'work/app'), encoding: 'utf8', env: { ...process.env, HOME: home } });
+  const labels = JSON.parse(r.stdout).instructions.map((i) => i.label);
+  assert.deepEqual(labels, ['~/.claude/CLAUDE.md', '~/AGENTS.md', 'CLAUDE.md']);
 });
