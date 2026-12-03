@@ -23,7 +23,8 @@ function host(on: On, project: object = {}) {
   const written: string[] = []
   const ran: (readonly string[])[] = []
   const compactions: { trigger: string; messages: number }[] = []
-  const usage = { tokens: 60_000, window: 200_000 }
+  // A fifth of a 200k window to begin with: under the first tier the original nudges at.
+  const usage = { tokens: 40_000, window: 200_000 }
   on('command.register', () => ({ value: { command: 'hstack' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.close', () => ({ value: undefined }))
@@ -31,7 +32,11 @@ function host(on: On, project: object = {}) {
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.cwd', () => ({ value: '/repo' }))
   on('session.id', () => ({ value: 's1' }))
-  on('session.usage', () => ({ value: { startedAt: 0, context: { ...usage, percent: Math.round((100 * usage.tokens) / usage.window) }, rateLimits: [] } as never }))
+  // Asked for its breakdown, the engine also says where it compacts by itself, when it does.
+  const auto: { threshold?: number } = {}
+  on('session.usage', (_, e) => ({
+    value: { startedAt: 0, context: { ...usage, percent: Math.round((100 * usage.tokens) / usage.window), ...(e.breakdown !== undefined ? { breakdown: { categories: [], memoryFiles: [], isAutoCompactEnabled: auto.threshold !== undefined, ...(auto.threshold !== undefined ? { autoCompactThreshold: auto.threshold } : {}) } } : {}) }, rateLimits: [] } as never,
+  }))
   // Read by id, the transcript is what stands since the last compaction, each message with its handle.
   on('session.messages', () => ({ value: transcript.map(m => ({ ...m })) as never }))
   // Core's own compaction: a summary in everything's place. A test sees when that happened.
@@ -76,7 +81,7 @@ function host(on: On, project: object = {}) {
     return isOutside || /\brm\b/.test(input.command ?? '') ? { decision: 'ask' as const, reason: 'outside the project' } : { decision: 'allow' as const }
   })
   const clock = mock.clock(on)
-  return { transcript, disk, written, ran, compactions, usage, settle: () => clock.settle(), mirror: () => disk.get(MIRROR) ?? '' }
+  return { transcript, disk, written, ran, compactions, usage, auto, settle: () => clock.settle(), mirror: () => disk.get(MIRROR) ?? '', status: () => disk.get(MIRROR.replace('LIVE_CTX_MAIN.txt', 'STATUS.txt')) ?? '' }
 }
 
 const COMMAND = { command: 'hstack', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 } } as const
@@ -104,9 +109,19 @@ function collapse(text: string, from: number, to: number, note: string): string 
   const first = heads.find(h => Number(h[1]) === from)
   const after = heads.find(h => Number(h[1]) === to + 1)
   if (first === undefined) throw new Error(`no turn ${from}`)
-  return `${text.slice(0, first.index)}[[CTX_TURN ${from} role=note]]\n${note}\n\n${after !== undefined ? text.slice(after.index) : ''}`
+  return `${text.slice(0, first.index)}[[CTX_TURN ${from} role=note]]\n${note}${after !== undefined ? `\n\n${text.slice(after.index)}` : ''}`
 }
 const turns = (text: string) => [...text.matchAll(/^\[\[CTX_TURN (\d+) role=([\w-]+)/gm)].map(h => `${h[1]} ${h[2]}`)
+const READOUT = /^\[context: ~\d+\/197952 tokens\]$/
+const PANE = { plugin: 'hstack', component: 'Pane', requestId: 'hstack', props: { title: 'hstack', isFocused: false, bodyColumns: 80, placement: 'dock', scroll: { offset: 0, bodyRows: 60 }, view: {} } } as const
+/** What the Context card says, as lines of text. */
+async function card($: Engine) {
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  if ((await ui.findAll({ type: 'Text', text: 'live context' })).length === 0) await ui.press({ key: 'stage-context' })
+  const all = (await ui.findAll({ type: 'Text' })).map(t => t.text)
+  await ui.unmount()
+  return all
+}
 
 test('live context is asked for by name: until then nothing is mirrored, and nothing about it is said', async ($, on) => {
   const seen = host(on)
@@ -121,12 +136,23 @@ test('live context is asked for by name: until then nothing is mirrored, and not
   const on_ = await $.command.run({ ...COMMAND, args: 'context' })
   expect(on_.text).toBe(`Live context is on, from the next prompt. Claude may edit ${MIRROR}; what it says becomes the conversation when a turn ends.`)
   expect(seen.ran.some(argv => argv.slice(2).join(' ') === 'live --session s1')).toBe(true)
-  expect(turns(seen.mirror())).toEqual(['1 user', '2 assistant', '3 tool', '4 assistant', '5 user'])
-  expect(seen.mirror().split('\n')[0]).toBe('[[LIVE_CONTEXT turns=5 tokens=~60000 budget=200000]]')
-  // Claude is told how the file works, once, and its file tools need no asking there — and only there.
+  // It is the original's rendering: a header and a turn's text, nothing else —
+  // and the task is not in it. That one is protected, and out of sight.
+  expect(turns(seen.mirror())).toEqual(['1 assistant', '2 tool', '3 assistant', '4 user'])
+  expect(seen.mirror().startsWith('[[CTX_TURN 1 role=assistant]]\nBash {"command":"grep -rn quote src/"}\n\n[[CTX_TURN 2 role=tool]]\nsrc/parser.py:100:')).toBe(true)
+  expect(seen.mirror().includes('Why does the importer drop rows?')).toBe(false)
+  // Beside it, the original's own status line, for `hstack ctx status`.
+  expect(seen.status()).toBe('40000/197952 tokens = 20% of your context budget used; 157952 free, growing ~0 tokens/turn recently.\n')
+  // Claude is told how the file works in the original's words, with this
+  // host's where the original describes its own harness…
   const told = (await $.prompt.compose(COMPOSE)).sections.find(s => s.id === 'hstack:context')?.text ?? ''
-  expect(told).toContain(`mirrored at \`${MIRROR}\``)
-  expect(told).toContain('Your budget is 200k tokens')
+  expect(told.startsWith('## Managing your context\n\n**Goal: maximize task success**')).toBe(true)
+  expect(told).toContain('Your context budget is 200000 tokens; each\nresult shows your current size.')
+  expect(told).toContain(`Your conversation is mirrored to \`${MIRROR}\` (refreshed before each\nof your requests). **Free up context by editing that file**`)
+  expect(told).toContain('becomes your context when this turn ends')
+  expect(told).toContain('`hstack ctx list` prints the turns')
+  expect(told).toContain('**Compact cheaply** — an edit forces everything *after* it to be re-read')
+  // …and its file tools need no asking there — and only there.
   expect((await $.tool.check({ tool: 'Write', input: { file_path: MIRROR, content: 'x' } } as never)).decision).toBe('allow')
   expect((await $.tool.check({ tool: 'Write', input: { file_path: '/home/someone/.ssh/config', content: 'x' } } as never)).decision).toBe('ask')
   expect((await $.tool.check({ tool: 'Bash', input: { command: `rm ${MIRROR}` } } as never)).decision).toBe('ask')
@@ -138,23 +164,28 @@ test('live context is asked for by name: until then nothing is mirrored, and not
   expect((await $.tool.check({ tool: 'Write', input: { file_path: MIRROR, content: 'x' } } as never)).decision).toBe('ask')
 })
 
-test("Claude's edit is checked as its command returns, shown at once, and becomes the conversation when the turn ends", async ($, on) => {
+test("Claude's edit is reconciled as its command returns, shown at once, and becomes the conversation when the turn ends", async ($, on) => {
   const seen = host(on)
   await begin($, seen)
   const before = seen.mirror()
 
-  // A command that has nothing to do with the mirror: nothing is said.
-  expect((await $.tool.call({ tool: 'Bash', command: 'ls' })).context).toBeUndefined()
+  // Every result shows the current size, as the original's do. A command
+  // that has nothing to do with the mirror gets that and nothing more.
+  expect((await $.tool.call({ tool: 'Bash', command: 'ls' })).context).toEqual(['[context: ~40000/197952 tokens]'])
 
   // Claude replaces the search and its output with a note — the file is
   // edited by the command, and read back when the command returns.
-  seen.disk.set(MIRROR, collapse(before, 2, 3, 'grep done: parser.py:142 splits on commas inside quotes.'))
-  const ran = await $.tool.call({ tool: 'Bash', command: "hstack ctx collapse 2-3 <<'NOTE'\ngrep done\nNOTE" })
-  expect(ran.context?.length).toBe(1)
-  expect(ran.context?.[0]).toMatch(/^\[live context: edit accepted — ~[\d.]+k → ~\d+ tokens, 4 turns\. It is your context from the end of this turn, or sooner if the window fills\.\]$/)
-  // The file is the context as it will be, in the form it is always written in.
-  expect(turns(seen.mirror())).toEqual(['1 user', '2 note', '3 assistant', '4 user'])
-  expect(seen.mirror()).toContain('[[CTX_TURN 2 role=note id=2-')
+  seen.disk.set(MIRROR, collapse(before, 1, 2, 'grep done: parser.py:142 splits on commas inside quotes.'))
+  const ran = await $.tool.call({ tool: 'Bash', command: "hstack ctx collapse 1-2 <<'NOTE'\ngrep done\nNOTE" })
+  expect(ran.context?.length).toBe(2)
+  // The size, less what the edit took out…
+  expect(ran.context?.[0]).toMatch(READOUT)
+  expect(Number(/~(\d+)\//.exec(ran.context?.[0] ?? '')?.[1])).toBeLessThan(38_000)
+  // …and the original's own note on the edit, with one line of this host's on when it takes hold.
+  expect(ran.context?.[1]).toMatch(/^\[LIVE_CTX_MAIN\.txt: edit applied — context ~\d+->\d+ tokens, 4 turns\]\n\[hstack: it becomes your context when this turn ends, or sooner if the window fills\.\]$/)
+  // The file is the context as it will be.
+  expect(turns(seen.mirror())).toEqual(['1 user', '2 assistant', '3 user'])
+  expect(seen.mirror().startsWith('[[CTX_TURN 1 role=user]]\n[context note]\ngrep done: parser.py:142 splits on commas inside quotes.\n\n[[CTX_TURN 2 role=assistant]]')).toBe(true)
   // Nothing has been done to the conversation yet.
   expect(seen.compactions).toEqual([])
 
@@ -162,30 +193,24 @@ test("Claude's edit is checked as its command returns, shown at once, and become
   // and what was said since the edit follows it there.
   seen.transcript.push(says('Fixed: csv.reader handles the quotes.', 'h6'))
   await step($)
-  expect(turns(seen.mirror())).toEqual(['1 user', '2 note', '3 assistant', '4 user', '5 assistant'])
+  expect(turns(seen.mirror())).toEqual(['1 user', '2 assistant', '3 user', '4 assistant'])
 
   // Until the turn ends the card says the edit is waiting…
-  const PANE = { plugin: 'hstack', component: 'Pane', requestId: 'hstack', props: { title: 'hstack', isFocused: false, bodyColumns: 80, placement: 'dock', scroll: { offset: 0, bodyRows: 60 }, view: {} } } as const
-  const card = async () => {
-    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-    if ((await ui.findAll({ type: 'Text', text: 'live context' })).length === 0) await ui.press({ key: 'stage-context' })
-    const all = (await ui.findAll({ type: 'Text' })).map(t => t.text)
-    await ui.unmount()
-    return all
-  }
-  const waiting = await card()
-  expect(waiting.some(t => /^Claude edited it at \d\d:\d\d: ~[\d.]+k → ~\d+ tokens \(2 removed, 1 note\)\. It becomes the conversation when this turn ends\.$/.test(t))).toBe(true)
-  // …and lists the context turn by turn, the note marked as one.
-  expect(waiting.filter(t => /^\d /.test(t) && !t.includes('turns,')).map(t => t.replace(/\s+/g, ' ').split(' ').slice(0, 3).join(' '))).toEqual(['1 user 8', '2 ✎ note', '3 assistant 12', '4 user 2', '5 assistant 10'])
+  const waiting = await card($)
+  expect(waiting.some(t => /^Claude edited it at \d\d:\d\d: ~[\d.]+k → ~\d+ tokens \(1 rewritten, 1 removed\)\. It becomes the conversation when this turn ends\.$/.test(t))).toBe(true)
+  // …and lists the context turn by turn: the task first, protected, and what
+  // was written in a message's place marked as such.
+  expect(waiting.filter(t => /^\s*(\d+ |task)/.test(t) && !t.includes('turns,')).map(t => t.replace(/\s+/g, ' ').trim().split(' ').slice(0, 3).join(' '))).toEqual(['task 8 Why', '1 ✎ user', '2 assistant 11', '3 user 2', '4 assistant 9'])
+  expect(waiting.some(t => t.startsWith('4 turns, ~') && t.endsWith('1 edit'))).toBe(true)
 
   // The turn ends. The edit is handed to the engine as a compaction this
   // plugin answers itself: core's summarizer is never reached.
   await $.turn.complete(END)
   await seen.settle()
   expect(seen.compactions).toEqual([])
-  const applied = await card()
+  const applied = await card($)
   expect(applied.some(t => t.endsWith('It is the conversation now.'))).toBe(true)
-  expect(applied.some(t => t.includes('1 edit applied'))).toBe(true)
+  expect(applied.some(t => t.endsWith('1 edit, 1 applied'))).toBe(true)
 })
 
 test('when the engine compacts by itself, an accepted edit stands in for its summary — where it makes room, and only then', async ($, on) => {
@@ -205,27 +230,29 @@ test('when the engine compacts by itself, an accepted edit stands in for its sum
 
   // Claude has replaced the search and its output with a note. The window
   // then fills mid-turn: the edit is the compaction. What is handed over is
-  // the engine's own messages where a block was left alone — by their
+  // the engine's own messages where a turn was left alone — by their
   // handles, tool calls and all — and the note elsewhere.
-  seen.disk.set(MIRROR, collapse(seen.mirror(), 2, 3, 'grep done: parser.py:142 splits on commas inside quotes.'))
-  await $.tool.call({ tool: 'Bash', command: "hstack ctx collapse 2-3 <<'NOTE'\ngrep done\nNOTE" })
+  seen.disk.set(MIRROR, collapse(seen.mirror(), 1, 2, 'grep done: parser.py:142 splits on commas inside quotes.'))
+  await $.tool.call({ tool: 'Bash', command: "hstack ctx collapse 1-2 <<'NOTE'\ngrep done\nNOTE" })
   seen.compactions.length = 0
   expect(await compact()).toEqual(['h1', 'user: [context note]\ngrep done: parser.py:142 splits on commas inside quotes.', 'h4', 'h5'])
   expect(seen.compactions).toEqual([])
+  // The card says how it came to be the conversation.
+  expect((await card($)).some(t => t.endsWith('It is the conversation now: when the window filled mid-turn, it stood in for the summary the engine would have written.'))).toBe(true)
   // It is the transcript now, and is not handed over twice.
   expect(await compact()).toEqual(['user: Summary written by the engine.'])
   await step($)
 
   // An edit that makes no room — a note added, nothing removed — is no
   // answer to a full window: the engine summarizes, as it would have.
-  seen.disk.set(MIRROR, `${seen.mirror()}\n[[CTX_TURN 9 role=plan]]\nnext: add a test\n`)
-  expect((await $.tool.call({ tool: 'Write', file_path: MIRROR, content: '…' })).context?.[0]).toContain('edit accepted')
+  seen.disk.set(MIRROR, `${seen.mirror()}\n\n[[CTX_TURN 9 role=plan]]\nnext: add a test`)
+  expect((await $.tool.call({ tool: 'Write', file_path: MIRROR, content: '…' })).context?.[1]).toContain('edit applied but it GREW context')
   expect(await compact()).toEqual(['user: Summary written by the engine.'])
   await step($)
 
   // A `/compact` the person typed asks for the engine's summary, and gets it, whatever is waiting.
-  seen.disk.set(MIRROR, collapse(seen.mirror(), 2, 3, 'short'))
-  await $.tool.call({ tool: 'Write', file_path: MIRROR, content: '…' })
+  seen.disk.set(MIRROR, collapse(seen.mirror(), 1, 2, 'short'))
+  expect((await $.tool.call({ tool: 'Write', file_path: MIRROR, content: '…' })).context?.[1]).toContain('edit applied — context')
   expect(await compact({ trigger: 'manual' })).toEqual(['user: Summary written by the engine.'])
   // So does a compaction inside a subagent: its conversation is not this one.
   expect(await compact({ agentId: 'a1' })).toEqual(['user: Summary written by the engine.'])
@@ -234,74 +261,100 @@ test('when the engine compacts by itself, an accepted edit stands in for its sum
 test('an edit is void once the conversation under it has changed, and the card says so', async ($, on) => {
   const seen = host(on)
   await begin($, seen)
-  seen.disk.set(MIRROR, collapse(seen.mirror(), 2, 3, 'grep done'))
-  expect((await $.tool.call({ tool: 'Write', file_path: MIRROR, content: '…' })).context?.[0]).toContain('edit accepted')
+  seen.disk.set(MIRROR, collapse(seen.mirror(), 1, 2, 'grep done'))
+  expect((await $.tool.call({ tool: 'Write', file_path: MIRROR, content: '…' })).context?.[1]).toContain('edit applied — context')
   // The person clears the conversation, or the engine summarizes it: the
   // messages the edit was made over are gone.
   seen.transcript.splice(0, seen.transcript.length, user('Summary written by the engine.', 'h9'), user('Carry on.', 'h10'))
   await step($)
   // The mirror is the conversation as it now is; nothing of the edit is laid over it.
-  expect(turns(seen.mirror())).toEqual(['1 user', '2 user'])
+  expect(seen.mirror()).toBe('[[CTX_TURN 1 role=user]]\nCarry on.')
   await $.turn.complete(END)
   expect(seen.compactions).toEqual([])
-  const ui = await $.ui.mount({ plugin: 'hstack', component: 'Pane', requestId: 'hstack', props: { title: 'hstack', isFocused: false, bodyColumns: 80, placement: 'dock', scroll: { offset: 0, bodyRows: 60 }, view: {} }, surface: 'terminal' } as never)
-  if ((await ui.findAll({ type: 'Text', text: 'live context' })).length === 0) await ui.press({ key: 'stage-context' })
-  expect((await ui.findAll({ type: 'Text' })).some(t => /^Claude's edit at \d\d:\d\d was dropped: the conversation changed under it\.$/.test(t.text))).toBe(true)
-  await ui.unmount()
+  expect((await card($)).some(t => /^Claude's edit at \d\d:\d\d was dropped: the conversation changed under it\.$/.test(t))).toBe(true)
 })
 
-test('an edit that breaks a rule is not applied, the file is put back, and the result says why', async ($, on) => {
+test('an edit that breaks the gate is not applied, the file is put back, and the note is the original\'s', async ($, on) => {
   // A project that wants compaction to mean smaller.
   const seen = host(on, { gate: 'shrink' })
   await begin($, seen)
   const before = seen.mirror()
   // Claude appends a long scratchpad: the context would grow.
-  seen.disk.set(MIRROR, `${before}\n[[CTX_TURN 6 role=plan]]\n${'step. '.repeat(400)}\n`)
+  seen.disk.set(MIRROR, `${before}\n\n[[CTX_TURN 6 role=plan]]\n${'step. '.repeat(400)}`)
   const grew = await $.tool.call({ tool: 'Write', file_path: MIRROR, content: '…' })
-  expect(grew.context?.[0]).toMatch(/^\[live context: edit not accepted — an edit must make the context smaller \(it would go ~[\d.]+k → ~[\d.]+k tokens\)\. The file was put back as it was\.\]$/)
+  expect(grew.context?.[1]).toMatch(/^\[LIVE_CTX_MAIN\.txt: edit REJECTED — it GREW context ~\d+->\d+ tokens, so it was NOT applied \(still ~\d+\)\. A compaction must SHRINK context: you likely duplicated\/appended content — replace stale text with a SHORTER summary instead\.\]$/)
   expect(seen.mirror()).toBe(before)
+  expect((await card($)).some(t => /^Claude's edit at \d\d:\d\d was not accepted: A compaction must SHRINK context\.$/.test(t))).toBe(true)
   // An edit aimed at the file that changed nothing is worth a word too.
   const none = await $.tool.call({ tool: 'Bash', command: `sed -i '' 's/zzz/yyy/' ${MIRROR}` })
-  expect(none.context?.[0]).toContain('no change — your edit matched nothing')
+  expect(none.context?.[1]).toMatch(/^\[LIVE_CTX_MAIN\.txt: NO change — your edit matched nothing, so context is still ~\d+ tokens\. Match text you have already seen, or target the real turn headers, which look like `\[\[CTX_TURN 12 role=assistant\]\]` \(turn index first, then role\)\.\]$/)
   // Nothing waits for the end of the turn.
   await $.turn.complete(END)
   expect(seen.compactions).toEqual([])
+  // Under the original's default, `fit`, the same scratchpad is kept — and said to have grown.
 })
 
-test('the request in hand survives any edit, and a tool call survives only with its result', async ($, on) => {
+test('under the default gate a note may grow the context, so long as it fits', async ($, on) => {
+  const seen = host(on)
+  await begin($, seen)
+  seen.disk.set(MIRROR, `${seen.mirror()}\n\n[[CTX_TURN 6 role=plan]]\n${'step. '.repeat(400)}`)
+  const grew = await $.tool.call({ tool: 'Write', file_path: MIRROR, content: '…' })
+  expect(grew.context?.[1]).toMatch(/^\[LIVE_CTX_MAIN\.txt: edit applied but it GREW context ~\d+->\d+ tokens \(it fits, so it was kept\)\. If you meant to condense, you likely duplicated content instead of replacing it\.\]\n\[hstack: /)
+  expect(turns(seen.mirror())).toEqual(['1 assistant', '2 tool', '3 assistant', '4 user', '5 user'])
+})
+
+test('the task and the request in hand survive any edit', async ($, on) => {
   const seen = host(on)
   await begin($, seen)
   // The whole file replaced by one line.
   seen.disk.set(MIRROR, 'importer bug: quoted commas; fix with csv.reader')
   const ran = await $.tool.call({ tool: 'Write', file_path: MIRROR, content: '…' })
-  expect(ran.context?.[0]).toContain('the request in hand is pinned and was put back')
-  expect(turns(seen.mirror())).toEqual(['1 note', '2 user'])
-  expect(seen.mirror()).toContain('Fix it.')
+  expect(ran.context?.[1]).toMatch(/^\[LIVE_CTX_MAIN\.txt: edit applied — context ~\d+->\d+ tokens, 2 turns\]\n\[hstack: it becomes your context when this turn ends, or sooner if the window fills; the request in hand is pinned and was put back\.\]$/)
+  // The line Claude wrote, as a note, and then the request it was working on.
+  expect(seen.mirror()).toBe('[[CTX_TURN 1 role=user]]\n[context note]\nimporter bug: quoted commas; fix with csv.reader\n\n[[CTX_TURN 2 role=user]]\nFix it.')
+  // The task is still the first thing in the context, though not in the file.
+  expect((await card($)).some(t => /^\s*task\s+8\s+Why does the importer drop rows\?$/.test(t))).toBe(true)
 })
 
-test('reminders come as the window fills: once a tier, with the size after each result from then on', async ($, on) => {
+test('nudges come as the window fills, in the original\'s tiers and words; near the limit, at every result', async ($, on) => {
   const seen = host(on)
   await begin($, seen)
-  // 30% of the window: nothing is said.
-  await $.turn.start({ text: 'go', turnId: 't1' })
-  await seen.settle()
-  expect((await $.tool.call({ tool: 'Bash', command: 'ls' })).context).toBeUndefined()
-  // Past half: said once…
-  seen.usage.tokens = 104_000
-  await $.turn.complete(END)
-  await seen.settle()
-  const first = (await $.tool.call({ tool: 'Bash', command: 'ls' })).context ?? []
-  expect(first.length).toBe(1)
-  expect(first[0]).toContain('[live context] Your context crossed 50% of its 200k-token budget (~104k used, ~96k left).')
-  expect(first[0]).toContain(MIRROR)
-  // …and after that, only how full it is.
-  expect((await $.tool.call({ tool: 'Bash', command: 'ls' })).context).toEqual(['[context: ~104k of 200k tokens]'])
+  const at = async (tokens: number) => {
+    seen.usage.tokens = tokens
+    await $.turn.complete(END)
+    await seen.settle()
+    return (await $.tool.call({ tool: 'Bash', command: 'ls' })).context ?? []
+  }
+  // A fifth of the window: the size, and nothing else.
+  expect(await at(40_000)).toEqual(['[context: ~40000/197952 tokens]'])
+  // Past a quarter: informational, once.
+  expect(await at(52_000)).toEqual(['[context: ~52000/197952 tokens]', 'CONTEXT BUDGET NUDGE: context is at ~25% of your 200000-token budget (52000 tokens). No action needed. Before your next few searches, make sure your notes record which queries and documents you already tried.'])
+  expect(await at(53_000)).toEqual(['[context: ~53000/197952 tokens]'])
+  // Past half: tidy once, with the original's contract for a note.
+  const half = await at(104_000)
+  expect(half[1]?.startsWith('CONTEXT BUDGET NUDGE: context is at ~50% of your 200000-token budget (104000 tokens). Finish the unit of work in flight, then tidy ONCE. When you write a replacement note, COPY facts forward')).toBe(true)
+  expect(await at(110_000)).toEqual(['[context: ~110000/197952 tokens]'])
+  // Past three quarters: compact settled spans — and what happens at the limit is said as it is here.
+  const most = await at(151_000)
+  expect(most[1]?.startsWith('CONTEXT BUDGET NUDGE: context is at ~75% of your 200000-token budget (151000 tokens) — close to the limit. Compact settled spans now — but do NOT wipe')).toBe(true)
+  expect(most[1]?.endsWith('if you cross the limit Claude Code summarizes the whole conversation itself, and what you would have kept is its to choose.')).toBe(true)
+  // Tidied back under half, then over it again: said again.
+  expect(await at(60_000)).toEqual(['[context: ~60000/197952 tokens]'])
+  expect((await at(104_000))[1]?.startsWith('CONTEXT BUDGET NUDGE: context is at ~50%')).toBe(true)
+  // In the last tenth: urgent, at every result.
+  const near = await at(190_000)
+  expect(near).toEqual(['[context: ~190000/197952 tokens]', 'CONTEXT BUDGET NUDGE (URGENT): You are at 190000/197952 tokens — over 90% of your hard context limit and about to be cut off. Compact your context THIS TURN (do nothing else): remove stale regions now. If you cross the limit Claude Code summarizes the whole conversation itself, and what you would have kept is its to choose.'])
+  expect((await at(191_000))[1]?.startsWith('CONTEXT BUDGET NUDGE (URGENT): You are at 191000/197952 tokens')).toBe(true)
+  // Over it: the size line says so, and nothing ends — the model is urged, as it was just below.
+  const over = await at(199_000)
+  expect(over[0]).toBe(`[context: ~199000/197952 tokens — OVER; compact ${MIRROR} now]`)
+  expect(over[1]?.startsWith('CONTEXT BUDGET NUDGE (URGENT): You are at 199000/197952 tokens — over 100% of your hard context limit')).toBe(true)
+  expect((await card($)).some(t => /\d+ nudges$/.test(t))).toBe(true)
 })
 
-test('the person can edit the conversation too, in the pane: their edit is taken as Claude\'s are', async ($, on) => {
+test('the person can edit the conversation too, in the pane: their edit is reconciled as Claude\'s are', async ($, on) => {
   const seen = host(on)
   await begin($, seen)
-  const PANE = { plugin: 'hstack', component: 'Pane', requestId: 'hstack', props: { title: 'hstack', isFocused: false, bodyColumns: 80, placement: 'dock', scroll: { offset: 0, bodyRows: 60 }, view: {} } } as const
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   await ui.press({ key: 'stage-context' })
   await seen.settle()
@@ -310,12 +363,13 @@ test('the person can edit the conversation too, in the pane: their edit is taken
   await seen.settle()
   expect(await ui.find({ key: 'editor' })).toBeDefined()
   // They add a line of their own for Claude to keep in mind, and save.
-  const text = `${seen.mirror()}\n[[CTX_TURN 9 role=preference]]\nAnswer in French.\n`
+  const text = `${seen.mirror()}\n\n[[CTX_TURN 9 role=preference]]\nAnswer in French.\n`
   await ui.post({ kind: 'save', path: MIRROR, text })
   await seen.settle()
-  expect(turns(seen.mirror())).toEqual(['1 user', '2 assistant', '3 tool', '4 assistant', '5 user', '6 preference'])
+  expect(turns(seen.mirror())).toEqual(['1 assistant', '2 tool', '3 assistant', '4 user', '5 user'])
+  expect(seen.mirror().endsWith('[[CTX_TURN 5 role=user]]\n[context note]\nAnswer in French.')).toBe(true)
   const said = (await ui.findAll({ type: 'Text' })).map(t => t.text)
-  expect(said.some(t => /^edit accepted — ~[\d.]+k → ~[\d.]+k tokens, 6 turns\. It becomes the conversation when the next turn ends\.$/.test(t))).toBe(true)
+  expect(said.some(t => /^edit applied: ~[\d.]+k → ~[\d.]+k tokens\. It becomes the conversation when the next turn ends\.$/.test(t))).toBe(true)
   await ui.post({ kind: 'done', path: MIRROR, text: seen.mirror(), isDirty: false })
   await seen.settle()
   expect((await ui.findAll({ type: 'Text' })).some(t => /^You edited it at \d\d:\d\d: .* \(1 note\)\. It becomes the conversation when the next turn ends\.$/.test(t.text))).toBe(true)
@@ -325,4 +379,27 @@ test('the person can edit the conversation too, in the pane: their edit is taken
   expect(seen.compactions).toEqual([])
   expect((await ui.findAll({ type: 'Text' })).some(t => t.text.endsWith('It is the conversation now.'))).toBe(true)
   await ui.unmount()
+})
+
+test('the budget is where the engine would compact by itself, unless the project names one', async ($, on) => {
+  const seen = host(on)
+  // A million-token window that the engine compacts at 97k: the limit that is real here.
+  seen.usage.window = 1_000_000
+  seen.auto.threshold = 97_000
+  await begin($, seen)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await seen.settle()
+  expect((await $.tool.call({ tool: 'Bash', command: 'ls' })).context?.[0]).toBe('[context: ~40000/94952 tokens]')
+  expect((await $.prompt.compose(COMPOSE)).sections.find(s => s.id === 'hstack:context')?.text).toContain('Your context budget is 97000 tokens;')
+})
+
+test('a budget the project names is the budget', async ($, on) => {
+  const seen = host(on, { budget: 60_000, reminders: [0.5] })
+  seen.auto.threshold = 97_000
+  await begin($, seen)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await seen.settle()
+  const said = (await $.tool.call({ tool: 'Bash', command: 'ls' })).context ?? []
+  expect(said[0]).toBe('[context: ~40000/57952 tokens]')
+  expect(said[1]?.startsWith('CONTEXT BUDGET NUDGE: context is at ~50% of your 60000-token budget (40000 tokens).')).toBe(true)
 })

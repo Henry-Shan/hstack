@@ -83,24 +83,27 @@ The pictures are in a browser because a terminal is made of characters. hstack d
 - `undo the save` puts back what the file said;
 - a save lands only if the file is still the one that was read: if Claude or another editor changed it meanwhile, the pane says so instead of writing over the change.
 
-**Live context: Claude can edit the conversation it reads.** The layers above are what a session starts from; the last layer is the conversation itself, and `/hstack context` makes that one Claude's to edit. The conversation is mirrored to a file, one block per message; Claude rewrites the file with its ordinary tools — replacing a search and its three thousand lines of output with the one line it learned from them — and what the file then says becomes the conversation. This is the method of [Context Language Models](https://arxiv.org/abs/2609.37725) (Shao et al., 2026), built for Claude Code after the design of [pi-clm](https://github.com/lolipopshock/pi-clm).
+**Live context: Claude can edit the conversation it reads.** The layers above are what a session starts from; the last layer is the conversation itself, and `/hstack context` makes that one Claude's to edit. This is the method of [Context Language Models](https://arxiv.org/abs/2609.37725) (Shao et al., 2026), and it runs on that paper's own context-management code, ported: the conversation is mirrored to a file, one `[[CTX_TURN n role=…]]` block per message; Claude rewrites the file with its ordinary tools — replacing a search and its three thousand lines of output with the one line it learned from them — and what the file then says becomes the conversation.
 
 ```
 │ live context  the conversation, as Claude will next read it      edit │
-│ 10 turns, ~307 tokens, 1 edit applied                                 │
-│ Claude edited it at 04:42: ~7.4k → ~225 tokens (1 rewritten, 1        │
-│ removed, 1 note). It is the conversation now.                         │
-│  1   user           17  Run the shell command: cat data.txt   — then… │
-│  2   assistant      21  [tool call: Bash]                             │
-│  3 ✎ note            6  data.txt has 300 lines.                       │
-│  4   assistant       1  done                                          │
+│ 30 turns, ~15k tokens, 6 edits, 5 applied, 8 nudges                   │
+│ Claude edited it at 05:49: ~9.1k → ~1.9k tokens (1 rewritten, 1       │
+│ removed). It is the conversation now: when the window filled          │
+│ mid-turn, it stood in for the summary the engine would have written.  │
+│      task          12  Why does the importer drop rows?               │
+│ 19   tool            8  (Bash completed with no output)               │
+│ 20 ✎ user           64  [ran cat data.txt; output removed. 300 lines… │
+│ 21   assistant      26  Collapsing the data.txt output now. I'm keep… │
 ```
 
-- **What Claude is given.** The file's path, how it works, and three commands that need no permission prompt: `hstack ctx list` (the turns: number, role, size, how each begins), `hstack ctx collapse 7-19` with a note on stdin (those turns become that note), and `hstack ctx drop 3,5`. It may also edit the file directly. It is reminded at 50%, 75% and 90% of the context budget, once each.
-- **What happens to an edit.** It is read back when the command that made it returns, and the tool's result says what came of it. A block left exactly as it was stays the engine's own message, tool calls included; a reworded one becomes text; a new one is a note, marked `✎` in the card. A tool call kept without its result, or a result without its call, is flattened to text rather than refused. The request being worked on is pinned: dropped or reworded, it is put back.
-- **When it takes hold.** An accepted edit shows in the mirror at once and becomes the transcript when the turn ends — the one moment Claude Code lets a plugin replace it. If the window fills first, mid-turn, and the edit makes room, it stands in for the summary the engine would have written. A `/compact` you type still gets the engine's summary.
-- **You can edit it too.** `edit` opens the mirror in the same editor as the CLAUDE.md layers; what you save is taken as Claude's edits are, and is the conversation from the end of the next turn.
-- **What it is not.** Nothing is removed unless Claude or you remove it. The mirror is conversation data: it is kept under `~/.claude/hstack/live/`, readable only by you, and removed with `/hstack context off`. Text Claude writes into its own context is marked as a note and is never passed off as yours or as a tool's — but a model can still drop something it should have kept, which is why the card shows every edit.
+- **What Claude is told and given.** The original's "Managing your context" instructions, with this host's words in the three places they describe the research harness. Every tool result ends with the size, `[context: ~60461/94952 tokens]`. Nudges come at 25%, 50% and 75% of the budget, once each and again after a tidy, and at every result in the last stretch before the limit. Three commands need no permission prompt: `hstack ctx list` (the turns: number, role, size, how each begins), `hstack ctx collapse 7-19` with a note on stdin, and `hstack ctx drop 3,5` — several to a command, one per line. Claude may also edit the file with anything else, subject to your permission mode.
+- **The budget is where the engine would compact by itself** — the limit that is real in Claude Code, as the end of the session is in the paper's harness — unless `.hstack.json` names one.
+- **What happens to an edit.** It is read back when the command that made it returns and reconciled by the original's rules: applied, or refused by the gate (`fit`, the default: an edit may grow the context if it still fits; `shrink`: it must get smaller), or found to have changed nothing — and the tool's result carries the original's note saying which. Then it is carried back to Claude Code's transcript, which is where hstack differs from the original: a turn left exactly as it was stays the engine's own message, tool calls included, instead of the whole history becoming plain text; a tool call kept without its result, or a result without its call, is flattened to text; text Claude wrote in the person's voice is marked `[context note]` and shown with `✎`; the task — the first thing you said — is protected and out of the mirror, as the original protects its task, and the request being worked on cannot be dropped either.
+- **When it takes hold.** In the paper's harness an edit is the context of the very next request. Claude Code lets a plugin replace the transcript in one place, a compaction, which a plugin may start only as a turn ends. So an applied edit shows in the mirror at once and becomes the transcript when the turn ends — or mid-turn, when the window fills: there it stands in for the summary the engine would have written, if it makes room. A `/compact` you type still gets the engine's summary.
+- **You can edit it too.** `edit` opens the mirror in the same editor as the CLAUDE.md layers; what you save is reconciled as Claude's edits are, and is the conversation from the end of the next turn.
+- **What it is not.** Nothing is removed unless Claude or you remove it. The mirror is conversation data: it is kept under `~/.claude/hstack/live/`, readable only by you, and removed with `/hstack context off`. A model can drop something it should have kept, which is why the card shows every edit.
+- **Its licence is not hstack's.** The ported code is in `hooks/clm/` and stays under the research code's licence, **CC BY-NC 4.0: no commercial use**. Everything else in hstack is MIT. See [Credits](#credits).
 
 **The context window is the bar at the top**: how full it is, as the status line counts it, read again at every step of a turn. It turns amber at three quarters and red at nine tenths.
 
@@ -185,11 +188,11 @@ Only for what cannot be derived. `.hstack.json` at the repository root:
   "proof": "optional",
   "autoApprove": true,
   "gate": true,
-  "context": { "budget": 120000, "reminders": [0.5, 0.75, 0.9], "gate": "fit" }
+  "context": { "budget": 120000, "reminders": [0.25, 0.5, 0.75], "gate": "fit" }
 }
 ```
 
-`context` is for live context, and every part of it is optional: `budget` is the size in tokens Claude is asked to keep its context under (the model's own window, unless you set one), `reminders` the fractions of it at which Claude is told, and `gate` is `"fit"` (an edit may grow the context, so long as it still fits) or `"shrink"` (an edit must make it smaller).
+`context` is for live context, and every part of it is optional: `budget` is the size in tokens Claude is asked to keep its context under (by default, the point at which Claude Code would compact by itself), `reminders` the fractions of it at which Claude is nudged (by default the original's: 0.25, 0.5, 0.75), and `gate` is `"fit"` (an edit may grow the context, so long as it still fits) or `"shrink"` (an edit must make it smaller).
 
 `proof` is `"optional"` (the default: a browser run is the agent's call), `"required"` (the gate asks for one when the app changed) or `false`.
 
@@ -202,13 +205,20 @@ A check whose command runs Playwright is a journey: it runs at the end of a turn
 - The pane needs a Claude Code recent enough to load mods. On an older one there is no pane and no `/hstack` to switch hstack on with; `hstack on --session <id>` from a shell switches the gate on for a session.
 - Journey steps come from a reporter added to Playwright through its `PW_TEST_REPORTER` variable, tested with Playwright 1.63. Where that does not load, the suite still runs and still gives its verdict; it is just one line.
 - Screenshots are shown in a browser, not in the pane. The frame for each step needs the fixture from the `prove` skill and Chromium; without them every step shows the final screen. While a journey runs the page shows its steps; its screens arrive when it ends.
-- Live context takes hold when a turn ends, not at the next request: inside one long turn an edit is accepted and shown but the engine still sends the old transcript, until the turn ends or the window fills. That is Claude Code's rule for when a plugin may replace a transcript, not a choice. An edit you make by hand between turns likewise takes hold at the end of the next turn.
+- Live context takes hold when a turn ends or the window fills, not at the next request: inside one long turn an edit is applied and shown but the engine still sends the old transcript until then. That is Claude Code's rule for when a plugin may replace a transcript, not a choice. An edit you make by hand between turns likewise takes hold at the end of the next turn. What the original does at the limit — roll back the newest turns, or grant one final turn and end the session — has no counterpart here: Claude is urged, and past the limit the engine summarizes.
+- Live context's core is CC BY-NC 4.0, not MIT: it may not be used commercially.
 - A docked pane cannot be given the keyboard for an editor of its own, so editing takes the whole window; after Escape the editor is still open in the docked pane, where a click in the text takes the keys.
 - Verified on macOS. Linux should behave the same; Windows is untested.
 
 ## Credits
 
-Live context implements the method of *Context Language Models* (Rulin Shao, Shannon Zejiang Shen, Junjie Oscar Yin and others, 2026, [arXiv:2609.37725](https://arxiv.org/abs/2609.37725)), after the design of [pi-clm](https://github.com/lolipopshock/pi-clm), which is MIT-licensed. The paper's research code is under CC BY-NC 4.0; none of it is in this repository. See [NOTICE](NOTICE).
+Live context is the method of *Context Language Models* (Rulin Shao, Shannon Zejiang Shen, Junjie Oscar Yin, Yuetai Li, Minheng Wang, Hamish Ivison, Radha Poovendran, Nathan Lambert, Teng Xiao, Mike Lewis, Wen-tau Yih, Luke Zettlemoyer, Pang Wei Koh, 2026, [arXiv:2609.37725](https://arxiv.org/abs/2609.37725)).
+
+`hooks/clm/` is a port to TypeScript of the context management in its research code, [facebookresearch/context-language-models](https://github.com/facebookresearch/context-language-models) — the context as an editable string and back, the fit-or-shrink gate, token counting, the budget and its nudges, the reconciliation of an edited mirror, the instructions to the model. It is copyright Meta Platforms, Inc. and affiliates and licensed **CC BY-NC 4.0**, which does not permit commercial use; that directory, its tests (`hooks/clm.test.ts`) and the script that records the original's answers (`test/clm-parity-gen.py`) are under that licence and not under hstack's. Each ported file says what was changed. The port is held to the original: its own tests, translated, and its answers on some four hundred recorded cases.
+
+How an edit is carried back to Claude Code's transcript — untouched turns kept whole, tool calls kept only in pairs — follows [pi-clm](https://github.com/lolipopshock/pi-clm), the Pi port by the paper's group (MIT).
+
+Everything else is hstack's own and MIT-licensed. See [NOTICE](NOTICE) and [LICENSE](LICENSE).
 
 ## Works well with
 

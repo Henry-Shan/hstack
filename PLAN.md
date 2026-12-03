@@ -7,7 +7,7 @@ Tan's setup: nothing is trusted because prose says so.
 It was worked out inside one real project first (eight pull requests, five
 components) and then rebuilt here from scratch to work in any repository.
 
-## What is built — v0.5.0
+## What is built — v0.6.0
 
 | Part | Where | What it is |
 |---|---|---|
@@ -20,7 +20,8 @@ components) and then rebuilt here from scratch to work in any repository.
 | Words | `lib/words.mjs` | a line of a test as a person would say it |
 | Viewer | `lib/view.mjs`, `lib/serve.mjs` | the journeys as a live page, served to this machine only: every step with its real screen |
 | Editor | `hooks/editor.tsx` | an editor of hstack's own, drawn in the pane, for the files Claude works under |
-| Live context | `hooks/context.ts`, `hooks/live.ts`, `lib/live.mjs` | the conversation as a file Claude may edit, after Context Language Models |
+| Live context | `hooks/clm/` | the context management of the Context Language Models research code, ported to TypeScript — under that code's licence, CC BY-NC 4.0 |
+| | `hooks/context.ts`, `hooks/live.ts`, `lib/live.mjs` | that code fitted to Claude Code: the transcript to its shape and back, when an edit can take hold, the mirror's home and Claude's commands for it |
 
 0.2.0 added the last row and redrew the pane as the five stages the whole
 thing started from — briefing, map, pre-flight, clicker, proof — always on
@@ -55,6 +56,12 @@ global CLAUDE.md was emptied. The viewer stopped being a file written when
 asked for and became a page that is served and follows the journeys as they
 run. And the Context stage gained its last layer, the conversation itself,
 as a file Claude may edit: live context.
+
+0.6.0 put live context on the original's own code. 0.5.0 had implemented
+the paper's method afresh, to keep the whole plugin MIT; what was asked for
+was that the original code be followed. So its context management is now
+ported, file for file, and held to the original's answers — and that
+directory carries the original's licence.
 
 ## Decisions, and why
 
@@ -93,66 +100,50 @@ is made, shown in the mirror from then on, and handed over as the turn
 ends — or, if the engine reaches its own threshold first, stands in for the
 summary it would have written.
 
-**Validity is hstack's; strategy is Claude's.** After pi-clm: an edit is
-never refused for what it keeps or drops, only made legal — tool calls kept
-in whole pairs, the request in hand pinned, a context that would open on the
-assistant given a line before it — and held to a size gate. What to keep is
-the model's call, and every edit is on screen.
+**The original's code, ported, under its licence.** `hooks/clm/` is the
+research harness's context management translated function for function:
+the context as an editable string and back, the gate, the counting, the
+budget and its nudges, the reconciliation of an edited mirror, the
+instructions. Python's own `strip`, whitespace, `len`, `round`, `str` and
+`json.dumps` are reproduced, because a port that reads a file almost as
+the original does is a different protocol. It is checked two ways: the
+original's own tests, translated, and some four hundred cases whose
+answers were recorded by running the original Python — mutated mirrors,
+budget scenarios turn by turn, and the original's real `step` in a
+stand-in sandbox. The research code is CC BY-NC 4.0, so that directory is
+too: hstack is MIT except for it, and `NOTICE` and the README say so
+where nobody can miss it. Whoever needs the whole plugin to be MIT can
+take 0.5.0's implementation, which shares no code with the original.
 
-**Written for this host, from the MIT port.** The paper's research code is
-CC BY-NC, which a plugin people use at work cannot carry. The method is
-the paper's; the design followed is pi-clm's, which is MIT; the code is
-hstack's own. `NOTICE` says so.
+**What the host changes, and nothing else.** Claude Code is not the
+harness the code was written for, in four ways, and `hooks/context.ts` is
+only those four. Its transcript has structure — tool calls, results,
+thinking — so it is put in the original's role-and-text shape first, and
+an edit is carried back after. The original rebuilds the whole history as
+plain text on any edit; here a turn left exactly as rendered stays the
+engine's own message, as pi-clm does, and a tool call survives only with
+its result. A person is in the conversation: text Claude writes in the
+person's voice is marked a note, the request in hand cannot be dropped,
+and a header inside a tool's output is held back with a backslash — the
+original's parser, shown such output, reads a turn of the assistant's.
+And the session does not end at the limit: the three sentences that say
+it does are fields in the port, filled here with what is true — the
+engine summarizes — and the roll-back and final-turn machinery is ported
+but never asked for.
 
-**Derive, don't configure.** Checks come from `package.json`, `go.mod`,
-`Cargo.toml`, `pyproject.toml` and a Makefile. `.hstack.json` is for what cannot
-be derived.
-
-**Not from the CI workflow.** The earlier plan was to parse workflow YAML into
-runnable jobs. It does not survive contact: a `run:` block is written for a
-fresh runner with secrets and services, and that project's own list of twenty
-jobs was curated by hand, not parsed. The workflow is read only to name what CI runs
-that hstack does not.
-
-**Block on what is new.** The first run on a real monorepo, with one deliberate
-type error, reported three failures — two of them already broken on its main
-development branch. So
-the engine remembers what each check last reported, freezes that at the start
-of a turn, and blocks only on problems that were not there. A failure is
-surfaced once, in the turn that introduced it.
-
-**Proof is asked for, once.** Running a whole browser suite at the end of
-every turn is slow and blunt. Leaving it to the person to press a button is
-the thing this plugin exists to end. So where a project has Playwright, a turn
-that changed the app and ran no journey is sent back to choose and run the one
-that covers its change — and if it stops again without one, it is let go and
-the pane says so.
-
-**Nothing for the person to run.** No buttons, no "run" commands. Verification
-is the agent's closing workflow — `hstack check`, then `hstack prove` on the
-journey that covers the change, then the report — because the agent is the only one who knows what
-was just changed. The gate is the backstop for when it forgets.
-
-**hstack checks hstack.** The repository carries a manifest and an
-`.hstack.json` for no other reason. The first time it ran on its own
-half-finished pane it found a render that crashed on incomplete project facts,
-which nobody running test commands by hand had noticed.
-
-**One run, one authority.** The command hook decides, and works without the
-pane. The pane starts the same engine first with `--prerun` so it can draw the
-run; the engine's lock makes the command hook wait for that run and reuse it.
-
-**Three skills, not nine.** The others considered — superpowers, impeccable,
-frontend-design, gstack's browse, agent-reach, artifact-design — are other
-people's and already install from their own sources. Vendoring them would
-shadow the originals for anyone who has them and stop them updating. README
-lists them instead.
+**The budget is where the engine would compact by itself.** The original
+counts down to the point its session ends. The point that is real in
+Claude Code is the engine's own compaction threshold, which it reports;
+a first live run counted down to the model's million-token window instead
+while the engine compacted at a hundred thousand, and the readout said
+6% all the way to the wall. A project can still name a budget.
 
 ## Verified, and how
 
-- 161 engine tests (one of them the viewer's page in a real browser), 60
-  pane tests and 9 fixture tests in a real browser — all of hstack's own
-  checks, run with `hstack check --all`
+- 161 engine tests (one of them the viewer's page in a real browser), 73
+  pane tests — 12 of them the port against the original — and 9 fixture
+  tests in a real browser: all of hstack's own checks, run with
+  `hstack check --all`
 - `claude plugin validate .` passes; the pane type-checks with `tsc -p .`
 - a Turborepo monorepo with two Go modules: 14 checks derived with no
   configuration; a real type error blocks
@@ -240,6 +231,25 @@ lists them instead.
   said Claude answered `not in my context`; a note added by hand in the
   pane's editor was accepted, applied at the end of the next turn, and
   followed in the turn after
+- the port against the original: `test/clm-parity-gen.py` runs the research
+  code's own modules (revision ca905d7) on 40 conversations, 148 edited
+  mirrors, 60 messages, 45 token counts, six budget controllers through
+  some forty operations each, and 64 turns of its real `step`, and records
+  the answers; the TypeScript port gives the same ones, to the character
+- live context on the ported code, in live sessions with the permission
+  mode at its default and the engine's compaction window set to 130k: every
+  tool result ending `[context: ~60461/94952 tokens]`, the budget being the
+  engine's own threshold; the original's nudges arriving and Claude acting
+  on them unasked ("Context is near budget, so I'm collapsing…"); four edits
+  in one turn through `hstack ctx list | tail -N` and `hstack ctx collapse`
+  with no permission prompt; and the window filling mid-turn three times —
+  at 97k the context dropped to 76k while the turn was still running, with
+  no summary written by the engine, the notes Claude had written appearing
+  in the transcript thirty-one, seventeen and four seconds before the turn's
+  last reply, and the card reading "when the window filled mid-turn, it
+  stood in for the summary the engine would have written". With nothing of
+  Claude's waiting, the same threshold got the engine's own sixteen-second
+  summary, as it should
 - the three things live context rests on, each tried in a throwaway mod
   before anything was built on it: a plugin's compaction answered by its own
   hook, with messages kept by handle and messages written new, replaces what
@@ -253,13 +263,14 @@ lists them instead.
 - a Claude Code too old to load mods
 - the pane staying closed after the person closes it — the test kit cannot
   raise a person's close
-- live context where the engine compacts by itself mid-turn: the hook's
-  answer there is tested, the engine reaching its threshold in a real session
-  was not waited for
 - live context over a long session: how well a model chooses what to keep
   was not measured, only that what it chooses is what it then reads
-- the reminders at 50%, 75% and 90% in a live session (tested; no session
-  was run that far)
+- a session's first turn: until the engine has reported where it compacts,
+  the budget is the model's whole window, and the first status line says so
+- the `shrink` gate and a refused edit in a live session (tested, and held
+  to the original's answers; no live session was made to grow its context)
+- several `hstack ctx` edits in one command, live: the approval is tested,
+  and after it was added the model happened to send them one at a time
 - the viewer's screens while a journey is still running: they arrive when it
   ends, since the film is handed over as an attachment
 - a save refused because the file changed underneath, or because it would
@@ -286,9 +297,9 @@ lists them instead.
    the pointer and arrow keys; `Svg` on the desktop app
 6. The film needs the fixture's `Film`: a project that copied the fixture
    before it had one shows the final screen only until it copies that part
-7. Live context applies between turns. If Claude Code comes to let a plugin
-   rewrite the messages of the next request, an edit can take hold at once,
-   as in the paper; until then a long turn waits for its end or the window
+7. Live context applies at a turn's end or when the window fills. If Claude
+   Code comes to let a plugin rewrite the messages of the next request, an
+   edit can take hold at once, as in the paper
 8. A person's edit to the conversation between turns takes hold at the end
    of the next turn, for the same reason
 9. `hstack prove` could say when a project's Playwright config starts no

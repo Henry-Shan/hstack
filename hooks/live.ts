@@ -2,22 +2,30 @@
  * Live context, the part that talks to the session: writing the mirror,
  * reading an edit back, and handing an accepted edit to the engine.
  *
- * The rules are in context.ts and are tested there. What is here is when
- * each runs, which Claude Code decides more than hstack does:
+ * What decides is the research harness's own code, ported in `./clm`: its
+ * `ContextEnv` reconciles an edited mirror — apply, reject, or no change, and
+ * the note the model reads — and its `BudgetController` says when to nudge.
+ * `./context.ts` fits Claude Code's transcript to that code's shape and back.
+ * What is here is when each runs, which Claude Code decides more than hstack:
  *
  *   before a model request   the mirror is written from the transcript, with
- *                            any accepted edit laid over it
- *   after a tool call        the mirror is read; if it changed, the edit is
- *                            checked, and the tool's result says what came of it
+ *                            any accepted edit laid over it (the original
+ *                            writes it before every command)
+ *   after a tool call        the mirror is read back and reconciled; the
+ *                            tool's result carries the size readout, the
+ *                            note, and a nudge when one is due (the
+ *                            original's `step`, then its budget check)
  *   as a turn ends           an accepted edit becomes the transcript — the one
  *                            moment a plugin may replace it
  *   when the engine compacts if it does so first, mid-turn, the edit stands
  *                            in for the summary it would have written
  *
- * A plugin's own compaction is heard by its own hook only when started from
- * the end-of-turn hook. Started from a timer, the engine's summarizer runs
- * instead, over the whole conversation: found by trying it. So nothing here
- * compacts from anywhere else.
+ * In the original an applied edit is the context of the very next request.
+ * Here it cannot be: Claude Code sends each request from its own transcript,
+ * and a plugin's compaction is heard by its own hook only when started from
+ * the end-of-turn hook. Started from a command it is refused; started from a
+ * timer the engine's summarizer runs instead, over the whole conversation.
+ * Found by trying. So nothing here compacts from anywhere else.
  */
 
 import { atom, read, update } from 'claude-code'
@@ -25,23 +33,31 @@ import type { EngineInterface, SessionCompactInput, SessionCompactResult, Sessio
 
 import type { HstackContext } from '../types'
 
-import { apply, crossed, DEFAULT_FRACTIONS, DEFAULT_RESERVE, digest, estimate, gate, pinOf, project, receipt, reminder, render, tiers, trailer } from './context'
-import type { Doc, Gate, Item, Row } from './context'
+import { BudgetController } from './clm/budget'
+import { renderedText, strip } from './clm/context_string'
+import { resolveAllowEditGrowth } from './clm/edit_gate'
+import { ContextEnv } from './clm/env'
+import { approxTokens, countTokens } from './clm/tokens'
+import { carry, digest, isNote, pinOf, project, show, unescape } from './context'
+import type { Item, Pending, Row, Shown } from './context'
 
 type Engine = EngineInterface
 
-const OFF: HstackContext = { isOn: false, applied: 0, fired: [] }
+const OFF: HstackContext = { isOn: false, applied: 0 }
 
-export const context = atom({ plugin: 'hstack', key: 'context' } as const, OFF, { shape: 'context-1' })
+export const context = atom({ plugin: 'hstack', key: 'context' } as const, OFF, { shape: 'context-2' })
 
 /** What a project may say about it, in `.hstack.json` under `context`. */
-export type Policy = { budget?: number; reminders?: readonly number[]; gate?: Gate }
+export type Policy = { budget?: number; reminders?: readonly number[]; gate?: 'fit' | 'shrink' }
 /** How full the window is, by the engine's own count. */
 export type Size = { tokens?: number; window?: number }
 
+/** The original's defaults: nudges at a quarter, a half and three quarters of the budget. */
+export const NUDGE_RATIOS = [0.25, 0.5, 0.75] as const
+
 // What the mirror was last written as, and the transcript it was written
 // from. Not kept across a reload: the next request writes it again.
-let shown: { doc: Doc; rows: Row[]; path: string } | undefined
+let shown: { doc: Shown; rows: Row[]; path: string } | undefined
 // One reader of the file at a time: tool calls of one reply end together.
 let queue: Promise<unknown> = Promise.resolve()
 // True only while the end-of-turn hook is handing an edit over.
@@ -60,19 +76,42 @@ async function rowsNow($: Engine): Promise<Row[] | null> {
   return Array.isArray(got) ? got.map(toRow) : null
 }
 
-const budgetOf = (policy: Policy, size: Size): number | undefined => policy.budget ?? size.window
+const dirOf = (path: string): string => path.slice(0, Math.max(0, path.lastIndexOf('/')))
 
-/** A line for each block, for the card: which turn, whose, how big, how it begins. */
-function listed(doc: Doc, rows: readonly Row[]): NonNullable<HstackContext['turns']> {
-  return doc.blocks.map(b => {
-    const item = doc.items[b.item]
+/**
+ * The original's budget controller and context environment, set for this
+ * session and with the counts they have kept so far. Made anew each time:
+ * what they remember lives in the session's state, which outlasts a reload.
+ */
+function harness(state: HstackContext, policy: Policy, size: Size, protect: number): { budget: BudgetController; env: ContextEnv } {
+  const budgetTokens = policy.budget ?? size.window ?? 0
+  const budget = new BudgetController({ budgetTokens, nudgeRatios: policy.reminders ?? NUDGE_RATIOS, persistentNudgeRatio: 'adaptive', protectPrefix: protect })
+  // The original's session ends at the limit. This one does not: the engine
+  // summarizes. The two sentences that say what happens are this host's.
+  budget.overflowConsequence = 'if you cross the limit Claude Code summarizes the whole conversation itself, and what you would have kept is its to choose'
+  budget.persistentConsequence = 'If you cross the limit Claude Code summarizes the whole conversation itself, and what you would have kept is its to choose.'
+  budget.restore(state.budget)
+  const path = state.path ?? ''
+  const env = new ContextEnv({ budget, ctxDir: dirOf(path), ctxFile: path, protect, allowEditGrowth: resolveAllowEditGrowth(policy.gate ?? null, null), contextBudgetTokens: budgetTokens })
+  env.overConsequence = 'or Claude Code will summarize the whole conversation itself.]'.slice(0, -1)
+  env.restore(state.env)
+  return { budget, env }
+}
+
+/** A line for each turn, for the card: which, whose, how big, how it begins. */
+function listed(doc: Shown, rows: readonly Row[]): NonNullable<HstackContext['turns']> {
+  return doc.messages.map((m, at) => {
+    const item = doc.items[doc.of[at] ?? -1]
+    const row = item !== undefined && 'row' in item ? rows[item.row] : undefined
+    const text = unescape(strip(renderedText(m)))
     return {
-      n: b.n,
-      role: b.role,
-      tokens: Math.ceil(b.body.length / 4),
-      says: (b.body.split('\n').find(line => line.trim() !== '') ?? '').slice(0, 120),
+      // The task is out of the mirror and has no number there.
+      n: at < doc.protect ? 0 : at - doc.protect + 1,
+      role: at < doc.protect ? 'task' : (m.role ?? 'user'),
+      tokens: approxTokens([m]),
+      says: (text.split('\n').find(line => line.trim() !== '' && line.trim() !== '[context note]') ?? '').slice(0, 120),
       // Written in a message's place: by an edit still waiting, or one that is the transcript now.
-      ...((item !== undefined && !('row' in item)) || !['user', 'assistant', 'tool'].includes(b.role) ? { isNote: true as const } : {}),
+      ...((item !== undefined && !('row' in item)) || (row !== undefined && isNote(row)) ? { isNote: true as const } : {}),
     }
   })
 }
@@ -86,70 +125,89 @@ async function write($: Engine, policy: Policy, size: Size): Promise<void> {
   // taken for one whose transcript changed under it.
   const state = await read($, context)
   if (!state.isOn || state.path === undefined) return
-  let items = project(state.pending as { items: Item[]; count: number; digest: string } | undefined, rows)
+  let items = project(state.pending as Pending | undefined, rows)
   if (items === null) {
     // The transcript under the edit is no longer the one it was made over —
     // compacted, cleared, rewound. The edit is void, and said to be.
     items = project(undefined, rows) ?? []
     await update($, context, s => ({ ...s, pending: undefined, ...(s.last !== undefined && s.last.state === 'accepted' ? { last: { ...s.last, state: 'void' as const } } : {}) }))
   }
-  const tokens = estimate(items, rows)
-  const budget = budgetOf(policy, size)
-  const doc = render(items, rows, { tokens: size.tokens ?? tokens, ...(budget !== undefined ? { budget } : {}) })
+  const doc = show(items, rows)
   if (shown === undefined || shown.path !== state.path || shown.doc.text !== doc.text) await $.fs.write(state.path, doc.text)
   shown = { doc, rows, path: state.path }
+  const tokens = countTokens(doc.messages)[0]
+  // What `hstack ctx status` prints: the original's reply to `context_status`.
+  const { env } = harness(state, policy, size, doc.protect)
+  const status = env.statusLine(doc.messages, size.tokens ?? 0)
+  if (status !== state.status) {
+    try {
+      await $.fs.write(`${dirOf(state.path)}/STATUS.txt`, `${status}\n`)
+    } catch {
+      /* the mirror is what matters */
+    }
+  }
   // The card shows the newest turns; a long conversation is not drawn whole.
   const turns = listed(doc, rows)
-  await update($, context, s => ({ ...s, tokens, turns: turns.slice(-60), count: turns.length }))
+  await update($, context, s => ({ ...s, tokens, status, turns: turns.slice(-60), count: turns.length - doc.protect }))
 }
 
+/** What came of reading the mirror back: nothing, or the original's note and where the edit stands. */
+type Taken = { note: string; state: 'accepted' | 'rejected' | 'unchanged'; before: number; after: number; also: string[] }
+
 /**
- * Read the mirror; if it is not what was written, take the edit.
- *
- * Returns what to tell whoever made it, or null where there is nothing to
- * say. `touched`: the command just run was aimed at the file, so that an
- * edit which changed nothing is worth a word.
+ * Read the mirror back and reconcile it, as the original's `step` does once
+ * its command has run. `command` is what ran — the original looks in it for
+ * the mirror's name, to tell an edit that changed nothing from no edit at all.
  */
-async function taken($: Engine, by: 'claude' | 'you', touched: boolean, policy: Policy, size: Size): Promise<string | null> {
+async function taken($: Engine, by: 'claude' | 'you', command: string, returnCode: number, policy: Policy, size: Size): Promise<Taken | null> {
   const state = await read($, context)
   if (!state.isOn || state.path === undefined || shown === undefined || shown.path !== state.path) return null
-  let text: string
+  let readBack: string | null
   try {
-    text = await $.fs.read(state.path)
+    readBack = await $.fs.read(state.path)
   } catch {
-    return null
+    readBack = null
   }
   const was = shown
-  const before = estimate(was.doc.items, was.rows)
-  if (text.trim() === was.doc.text.trim()) return touched ? receipt({ state: 'unchanged', tokens: size.tokens ?? before }) : null
-  const made = apply(text, was.doc, was.rows, pinOf(was.doc.items, was.rows))
-  if (JSON.stringify(made.items) === JSON.stringify(was.doc.items)) {
-    // Spacing, or a header retyped: nothing of the context changed. The file
-    // is put back in the form it is always written in.
-    await $.fs.write(state.path, was.doc.text)
-    return touched ? receipt({ state: 'unchanged', tokens: size.tokens ?? before }) : null
-  }
-  const after = estimate(made.items, was.rows)
-  // The engine's own count of the whole window, moved by what the edit moves.
-  const whole = size.tokens ?? before
-  const budget = budgetOf(policy, size)
-  const verdict = gate(policy.gate ?? 'fit', { before: whole, after: Math.max(0, whole - before + after), limit: budget !== undefined ? budget - DEFAULT_RESERVE : 0 })
-  const counts = { kept: made.kept, edited: made.edited, removed: made.removed, added: made.added }
+  const { budget, env } = harness(state, policy, size, was.doc.protect)
+  // What an edit must fit: the limit, less what is in the window that is not
+  // the conversation — the system prompt, the tools — which the original's
+  // count holds and this one cannot see.
+  const outside = size.tokens !== undefined ? Math.max(0, size.tokens - countTokens(was.doc.messages)[0]) : 0
+  const limit = budget.strictTarget ? Math.max(0, budget.strictTarget - outside) : 0
+  const r = env.reconcile({ command, messages: was.doc.messages, rendered: was.doc.text, readBack, returnCode, limit })
+  await update($, context, s => ({ ...s, env: env.state() }))
+  if (r.note === '') return null
+  const note = r.note.replace(/^\n/, '')
   const at = await $.clock.now()
-  if (!verdict.isAllowed) {
-    await $.fs.write(state.path, was.doc.text)
-    await update($, context, s => ({ ...s, last: { at, by, state: 'rejected' as const, before, after, ...counts, why: verdict.why } }))
-    return receipt({ state: 'rejected', before, after, why: verdict.why })
+  const { before, after } = r.editRec
+  if (!r.ctxChanged || readBack === null) {
+    const isRefused = note.includes('edit REJECTED')
+    if (isRefused) {
+      // Not applied: the file is put back as it was (the original writes it anew before its next command).
+      await $.fs.write(state.path, was.doc.text)
+      await update($, context, s => ({ ...s, last: { at, by, state: 'rejected' as const, before, after, kept: 0, edited: 0, removed: 0, added: 0, why: /\. (A compaction must SHRINK context|An edit must FIT the \d+-token limit):/.exec(note)?.[1] ?? 'it grew the context' } }))
+    }
+    return { note, state: isRefused ? 'rejected' : 'unchanged', before, after, also: [] }
   }
-  await update($, context, s => ({
-    ...s,
-    pending: { items: made.items, count: was.rows.length, digest: digest(was.rows, was.rows.length) },
-    last: { at, by, state: 'accepted' as const, before, after, ...counts },
-  }))
-  // The file as it now stands, in the form it is always written in: ids and
-  // numbers that match what the next edit will be made against.
-  await write($, policy, { ...size, ...(size.tokens !== undefined ? { tokens: Math.max(0, whole - before + after) } : {}) })
-  return receipt({ state: 'accepted', before, after, turns: shown.doc.blocks.length, isPinned: made.isPinned, flattened: made.flattened })
+  // Applied, by the original's rules. Carried back to this transcript: what
+  // was left alone stays the engine's own message, the rest is text.
+  const made = carry(readBack, was.doc, was.rows, pinOf(was.doc.items, was.rows))
+  const also = [
+    'it becomes your context when this turn ends, or sooner if the window fills',
+    ...(made.isPinned ? ['the request in hand is pinned and was put back'] : []),
+    ...(made.flattened > 0 ? [`${made.flattened} tool ${made.flattened === 1 ? 'message lost its other half and is' : 'messages lost their other halves and are'} now text`] : []),
+  ]
+  if (JSON.stringify(made.items) !== JSON.stringify(was.doc.items)) {
+    await update($, context, s => ({
+      ...s,
+      pending: { items: made.items, count: was.rows.length, digest: digest(was.rows, was.rows.length) },
+      last: { at, by, state: 'accepted' as const, before, after, kept: made.kept, edited: made.edited, removed: made.removed, added: made.added },
+    }))
+  }
+  // The file as it now stands, in the form it is always written in.
+  await write($, policy, size.tokens !== undefined ? { ...size, tokens: Math.max(0, size.tokens - before + after) } : size)
+  return { note, state: 'accepted', before, after, also }
 }
 
 const inTurn = <T>(work: () => Promise<T>): Promise<T> => {
@@ -161,39 +219,48 @@ const inTurn = <T>(work: () => Promise<T>): Promise<T> => {
 /** Before a model request: take an edit made by hand since the last, then write the mirror. */
 export async function mirror($: Engine, policy: Policy, size: Size): Promise<void> {
   await inTurn(async () => {
-    await taken($, 'you', false, policy, size)
+    await taken($, 'you', 'ls', 0, policy, size)
     await write($, policy, size)
   })
 }
 
 /**
- * After a tool call: what the model should read after its result — what
- * came of an edit, a reminder that a tier was crossed, how full the context
- * is. Empty when there is nothing to say.
+ * After a tool call: what the model reads after its result. In the
+ * original's order — the size readout, then the note on an edit — and after
+ * them the nudge its budget check would have added before the next request.
  */
-export async function after($: Engine, touched: boolean, policy: Policy, size: Size): Promise<string[]> {
+export async function after($: Engine, call: { command: string; returnCode: number }, policy: Policy, size: Size): Promise<string[]> {
   return inTurn(async () => {
     const state = await read($, context)
-    if (!state.isOn || state.path === undefined) return []
+    if (!state.isOn || state.path === undefined || shown === undefined) return []
     const said: string[] = []
-    const came = await taken($, 'claude', touched, policy, size)
-    if (came !== null) said.push(came)
-    const budget = budgetOf(policy, size)
-    if (budget !== undefined && size.tokens !== undefined) {
-      const all = tiers(budget, policy.reminders ?? DEFAULT_FRACTIONS)
-      const now = crossed(size.tokens, all, state.fired)
-      if (now.fired.join() !== state.fired.join()) await update($, context, s => ({ ...s, fired: now.fired }))
-      if (now.tier !== undefined) said.push(reminder(now.tier, { tokens: size.tokens, budget }, state.path))
-      // The size after each result, once it is worth watching.
-      else if (all[0] !== undefined && size.tokens >= all[0].tokens) said.push(trailer({ tokens: size.tokens, budget }))
-    }
+    const came = await taken($, 'claude', call.command, call.returnCode, policy, size)
+    const now = await read($, context)
+    const { budget, env } = harness(now, policy, size, shown.doc.protect)
+    if (budget.enabled) {
+      // The size is the engine's own count of the window, where it gives one.
+      const whole = size.tokens !== undefined ? Math.max(0, size.tokens - (came?.state === 'accepted' ? came.before - came.after : 0)) : budget.count(shown.doc.messages)
+      said.push(env.readout(whole).replace(/^\n/, ''))
+      if (came !== null) said.push(came.also.length > 0 ? `${came.note}\n[hstack: ${came.also.join('; ')}.]` : came.note)
+      const decision = budget.evaluate(shown.doc.messages, whole)
+      // Over the limit the original grants one final turn and ends the
+      // session. Nothing ends here: the model is urged, as it is just below.
+      const nudge = decision.action === 'final_turn' || decision.action === 'stop' ? budget.persistentNudgeMessage(whole, 1) : typeof decision.messages[0]?.content === 'string' ? (decision.messages[0].content as string) : null
+      if (nudge !== null) said.push(nudge)
+      await update($, context, s => ({ ...s, budget: budget.state() }))
+    } else if (came !== null) said.push(came.also.length > 0 ? `${came.note}\n[hstack: ${came.also.join('; ')}.]` : came.note)
     return said
   })
 }
 
-/** The person saved the mirror in the pane's editor: their edit, taken like any other. */
-export async function byHand($: Engine, policy: Policy, size: Size): Promise<string | null> {
-  return inTurn(() => taken($, 'you', true, policy, size))
+/** The person saved the mirror in the pane's editor: their edit, reconciled as Claude's are. */
+export async function byHand($: Engine, policy: Policy, size: Size): Promise<{ state: 'accepted' | 'rejected' | 'unchanged'; before: number; after: number; why?: string } | null> {
+  return inTurn(async () => {
+    const came = await taken($, 'you', 'edited LIVE_CTX_MAIN.txt by hand', 0, policy, size)
+    if (came === null) return null
+    const why = (await read($, context)).last?.why
+    return { state: came.state, before: came.before, after: came.after, ...(came.state === 'rejected' && why !== undefined ? { why } : {}) }
+  })
 }
 
 /**
@@ -220,15 +287,17 @@ export async function handOver($: Engine, policy: Policy, size: Size): Promise<v
     }
     // Written again whether or not anything was handed over: the turn's last
     // reply is in the transcript now, and the card should show it.
-    await taken($, 'you', false, policy, size)
+    await taken($, 'you', 'ls', 0, policy, size)
     await write($, policy, size)
   })
 }
 
+const sizeOf = (items: readonly Item[], rows: readonly Row[]): number => countTokens(show(items, rows).messages)[0]
+
 /**
  * The engine is about to compact. Where an accepted edit is waiting, the
  * edit is the compaction: the messages it kept, as the engine holds them,
- * and the notes written in place of the rest.
+ * and the text written in place of the rest.
  *
  * It stands in only where that is what was meant: this plugin's own
  * hand-over, or the engine's threshold reached mid-turn with an edit that
@@ -254,8 +323,9 @@ export async function answer($: Engine, e: SessionCompactInput, next: (e: Sessio
     held = Array.isArray(got) ? got : []
   }
   const rows = held.map(toRow)
-  const items = project(state.pending as { items: Item[]; count: number; digest: string } | undefined, rows)
-  const isRoom = items !== null && state.pending !== undefined && estimate(items, rows) <= 0.8 * estimate(project(undefined, rows) ?? [], rows)
+  const items = project(state.pending as Pending | undefined, rows)
+  const before = sizeOf(project(undefined, rows) ?? [], rows)
+  const isRoom = items !== null && state.pending !== undefined && sizeOf(items, rows) <= 0.8 * before
   if (items === null || state.pending === undefined || (!mine && !isRoom)) {
     // Nothing of the reader's to put in the summary's place. Its own
     // hand-over is called off; the engine's compaction goes ahead as it would.
@@ -264,14 +334,13 @@ export async function answer($: Engine, e: SessionCompactInput, next: (e: Sessio
     shown = undefined
     return done
   }
-  const before = estimate(project(undefined, rows) ?? [], rows)
-  const tokens = estimate(items, rows)
+  const tokens = sizeOf(items, rows)
   const messages = items.map(item => {
     const own = 'row' in item ? held[item.row] : undefined
     return own ?? { role: 'row' in item ? ('user' as const) : item.role, text: 'row' in item ? '' : item.text, toolUses: [] }
   })
   shown = undefined
-  await update($, context, s => ({ ...s, pending: undefined, applied: s.applied + 1, ...(s.last !== undefined ? { last: { ...s.last, state: 'applied' as const } } : {}) }))
+  await update($, context, s => ({ ...s, pending: undefined, applied: s.applied + 1, ...(s.last !== undefined ? { last: { ...s.last, state: 'applied' as const, via: mine ? ('turn' as const) : ('window' as const) } } : {}) }))
   return { messages, tokensBefore: before, tokensAfter: tokens }
 }
 
@@ -299,7 +368,7 @@ export async function switchLive($: Engine, on: boolean, engine: string, policy:
     /* no Node, no mirror */
   }
   if (path === '') return null
-  await update($, context, () => ({ isOn: true, path, applied: 0, fired: [] }))
+  await update($, context, () => ({ isOn: true, path, applied: 0 }))
   await mirror($, policy, size)
   return path
 }

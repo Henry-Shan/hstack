@@ -160,13 +160,15 @@ export type HstackContext = {
    * makes, how many of the transcript's messages it stands in for, and a
    * print of them — an edit is not laid over a transcript that changed.
    */
-  pending?: { items: ({ row: number } | { role: 'user' | 'assistant'; text: string; as?: string })[]; count: number; digest: string }
+  pending?: { items: ({ row: number } | { role: 'user' | 'assistant'; text: string })[]; count: number; digest: string }
   /** What became of the last edit: made by whom, how big before and after, and where it stands. */
   last?: {
     at: number
     by: 'claude' | 'you'
     /** `accepted`: waiting for the turn to end. `applied`: it is the transcript. `void`: the transcript changed under it. */
     state: 'accepted' | 'applied' | 'rejected' | 'void'
+    /** How an applied edit became the transcript: handed over as the turn ended, or stood in for the engine's own summary when the window filled mid-turn. */
+    via?: 'turn' | 'window'
     before: number
     after: number
     kept: number
@@ -177,8 +179,12 @@ export type HstackContext = {
   }
   /** How many edits have become the transcript. */
   applied: number
-  /** The reminders already given, by tier. */
-  fired: string[]
+  /** What the ported budget controller remembers: the tiers it has nudged at, and its count of nudges. */
+  budget?: { nudged: number[]; isFinalized: boolean; tokRatio: number; nNudges: number }
+  /** What the ported context environment has counted: edits applied, real ones, ones that grew, ones refused. */
+  env?: { tokensAtLastEdit: number; turnsSinceEdit: number; nCtxSyncs: number; nCtxSyncsReal: number; nCtxGrew: number; nCtxRejected: number }
+  /** The original's status line, as last written for `hstack ctx status`. */
+  status?: string
   /** The mirrored context's size, estimated. */
   tokens?: number
   /** How many turns the mirror holds; `turns` lists the newest of them. */
@@ -196,6 +202,8 @@ export type HstackUsage = {
   parts?: { name: string; tokens: number }[]
   /** The instruction and memory files that are in the window, and how much of it each takes. */
   files?: { path: string; tokens: number }[]
+  /** Where the engine compacts by itself, in tokens; absent where it does not. */
+  threshold?: number
 }
 
 export type HstackRun = {

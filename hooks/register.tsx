@@ -49,7 +49,8 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import type { HstackCheck, HstackContext, HstackDoc, HstackJourney, HstackLive, HstackProject, HstackRun, HstackStageName, HstackStages, HstackTest } from '../types'
 
-import { guidance as contextGuidance, short } from './context'
+import { managingContext } from './clm/prompts'
+import { HOST_WORDS, short } from './context'
 import { after, answer, byHand, handOver, mirror, switchLive } from './live'
 import type { Policy, Size } from './live'
 
@@ -73,8 +74,8 @@ const isDismissed = atom({ plugin: 'hstack', key: 'isDismissed' } as const, fals
 const isOn = atom({ plugin: 'hstack', key: 'isOn' } as const, false)
 // Live context: the same value live.ts keeps. Named here as well because a
 // module's reads are checked against the atoms written in its own file.
-const NO_CONTEXT: HstackContext = { isOn: false, applied: 0, fired: [] }
-const context = atom({ plugin: 'hstack', key: 'context' } as const, NO_CONTEXT, { shape: 'context-1' })
+const NO_CONTEXT: HstackContext = { isOn: false, applied: 0 }
+const context = atom({ plugin: 'hstack', key: 'context' } as const, NO_CONTEXT, { shape: 'context-2' })
 
 type Engine = EngineInterface
 
@@ -653,10 +654,17 @@ async function saved($: Engine, path: string, typed: string): Promise<void> {
   const { policy, size } = await sizing($)
   const came = await byHand($, policy, size)
   // What became of it, where a save's own note stands; the file is read
-  // again, since an accepted edit is rewritten in the mirror's own form.
+  // again, since an applied edit is rewritten in the mirror's own form.
   await reread($, path)
   // Said to the person, not to Claude: the same facts, and when it takes hold for them.
-  const said = came === null ? null : came.replace(/^\[live context: |\]$/g, '').replace(/ It is your context from the end of this turn, or sooner if the window fills\.$/, ' It becomes the conversation when the next turn ends.')
+  const said =
+    came === null
+      ? null
+      : came.state === 'accepted'
+        ? `edit applied: ~${short(came.before)} → ~${short(came.after)} tokens. It becomes the conversation when the next turn ends.`
+        : came.state === 'rejected'
+          ? `edit not applied: it would grow the conversation ~${short(came.before)} → ~${short(came.after)} tokens${came.why !== undefined ? ` (${came.why})` : ''}. The file was put back as it was.`
+          : 'saved; nothing of the conversation changed'
   if (said !== null) await update($, docs, all => (all[path] !== undefined ? { ...all, [path]: { ...all[path], note: said } } : all))
 }
 
@@ -861,6 +869,8 @@ async function meter($: Engine, withParts = false): Promise<void> {
       // A reading without parts keeps the last parts: they move slowly.
       ...(parts.length > 0 ? { parts } : was?.parts !== undefined ? { parts: was.parts } : {}),
       ...(inWindow.length > 0 ? { files: inWindow } : was?.files !== undefined ? { files: was.files } : {}),
+      // Where the engine summarizes by itself: what live context counts down to.
+      ...(typeof breakdown?.autoCompactThreshold === 'number' && breakdown.autoCompactThreshold > 0 ? { threshold: breakdown.autoCompactThreshold } : was?.threshold !== undefined && breakdown === undefined ? { threshold: was.threshold } : {}),
     }))
   } catch {
     // No reading yet, or the session is ending: the bar is simply not drawn.
@@ -876,7 +886,12 @@ async function pickTest($: Engine, id: string): Promise<void> {
 async function sizing($: Engine): Promise<{ policy: Policy; size: Size }> {
   const facts = await read($, project)
   const used = await read($, usage)
-  return { policy: facts?.context ?? {}, size: { ...(used?.tokens !== undefined ? { tokens: used.tokens } : {}), ...(used?.window !== undefined ? { window: used.window } : {}) } }
+  // The budget, where the project names none, is the point at which the
+  // engine would compact by itself — the limit that is real in this host, as
+  // the end of the session is in the original's — and the whole window only
+  // where the engine never does.
+  const limit = used?.threshold ?? used?.window
+  return { policy: facts?.context ?? {}, size: { ...(used?.tokens !== undefined ? { tokens: used.tokens } : {}), ...(limit !== undefined ? { window: limit } : {}) } }
 }
 
 /** Is live context on, in a session hstack is on in? */
@@ -1039,7 +1054,11 @@ export const register: Register = on => {
     if (e.agentId === undefined && (await read($, isOn))) {
       await follows($)
       void sync($)
-      void meter($, true)
+      // With live context on, the window's figures are wanted before the
+      // turn's first request, not some time after it: the budget is where
+      // the engine compacts by itself, and that is one of them.
+      if ((await read($, context)).isOn) await meter($, true)
+      else void meter($, true)
     }
     return next(e)
   })
@@ -1071,20 +1090,23 @@ export const register: Register = on => {
     // here: the one moment a plugin may replace it.
     if (e.agentId === undefined && (await isLive($))) {
       try {
+        // The window's figures first: what the mirror's status says, and what
+        // an edit made by hand is held to, should be this turn's, not the last's.
+        await meter($, true)
         const { policy, size } = await sizing($)
         await handOver($, policy, size)
       } catch {
         /* the edit waits for the next turn's end */
       }
-    }
-    if (await read($, isOn)) void meter($, true)
+    } else if (await read($, isOn)) void meter($, true)
     return completed
   })
 
   // The engine compacts — at this plugin's asking as a turn ends, or by
   // itself when the window fills. Where Claude has edited its context, that
   // edit is the compaction.
-  on('session.compact', ($, e, next) => answer($, e, next))
+  // If hstack's part in it fails, the engine's own compaction goes ahead.
+  on('session.compact', ($, e, next) => answer($, e, next)).catch(($, e, next) => next(e))
 
   // After any tool call of Claude's own: was the mirror edited, and is the
   // context near a tier? What there is to say rides behind the tool's result.
@@ -1094,15 +1116,22 @@ export const register: Register = on => {
     try {
       const path = (await read($, context)).path ?? ''
       const call = e as { command?: unknown; file_path?: unknown }
-      const touched = (typeof call.command === 'string' && (call.command.includes(path) || /(?:^|[\s;&|(])hstack\s+ctx\s+(?:collapse|drop)\b/.test(call.command))) || call.file_path === path
+      // What ran, as the original's environment is told it: it looks there
+      // for the mirror's name, to know an edit that changed nothing from no
+      // edit at all. `hstack ctx` edits the mirror without naming it; a file
+      // tool names it in a field of its own.
+      const command =
+        typeof call.command === 'string'
+          ? /(?:^|[\s;&|(])hstack\s+ctx\s+(?:collapse|drop)\b/.test(call.command) ? `${call.command} # ${path}` : call.command
+          : typeof call.file_path === 'string' ? `${e.tool} ${call.file_path}` : e.tool
       const { policy, size } = await sizing($)
-      const said = await after($, touched, policy, size)
+      const said = await after($, { command, returnCode: ran.isError === true ? 1 : 0 }, policy, size)
       if (said.length === 0 || ran.isError === true) return ran
       return { ...ran, context: [...(ran.context ?? []), ...said] }
     } catch {
       return ran
     }
-  })
+  }).catch(($, e, next) => next(e))
 
   // The mirror is Claude's to edit: its file tools need no asking there, and
   // there only. (Its `hstack ctx` commands are approved with hstack's others.)
@@ -1112,7 +1141,7 @@ export const register: Register = on => {
     const asked = (e.input as { file_path?: unknown } | undefined)?.file_path
     if (path === undefined || asked !== path || !(await isLive($))) return next(e)
     return { decision: 'allow' as const, reason: "hstack's mirror of this conversation, which Claude may edit" }
-  })
+  }).catch(($, e, next) => next(e))
 
   // An edit is what makes a result old. One registration per tool, written
   // out: a loop over the three names made the matcher a union, and the type
@@ -1163,7 +1192,10 @@ export const register: Register = on => {
     const held = await read($, context)
     if (held.isOn && held.path !== undefined) {
       const { policy, size } = await sizing($)
-      sections.push({ id: 'hstack:context', text: contextGuidance(held.path, policy.budget ?? size.window), scope: 'session' as const })
+      const budget = policy.budget ?? size.window
+      // The original's own instructions, with this host's words where they
+      // describe the research harness and not the method.
+      sections.push({ id: 'hstack:context', text: managingContext({ contextBudget: budget !== undefined ? `${budget} tokens` : 'the model\'s context window', ctxFile: held.path, host: HOST_WORDS }), scope: 'session' as const })
     }
     return sections.length === composed.sections.length ? composed : { sections }
   })
@@ -1606,11 +1638,22 @@ export const register: Register = on => {
             ? `${who === 'You' ? 'Your' : "Claude's"} edit at ${when} was not accepted: ${last.why ?? 'it did not fit'}.`
             : last.state === 'void'
               ? `${who === 'You' ? 'Your' : "Claude's"} edit at ${when} was dropped: the conversation changed under it.`
-              : `${who} edited it at ${when}: ${sizes}. ${last.state === 'applied' ? 'It is the conversation now.' : who === 'You' ? 'It becomes the conversation when the next turn ends.' : 'It becomes the conversation when this turn ends.'}`
-      const turns = held.turns ?? []
+              : `${who} edited it at ${when}: ${sizes}. ${last.state === 'applied' ? (last.via === 'window' ? 'It is the conversation now: when the window filled mid-turn, it stood in for the summary the engine would have written.' : 'It is the conversation now.') : who === 'You' ? 'It becomes the conversation when the next turn ends.' : 'It becomes the conversation when this turn ends.'}`
+      // The task is protected and out of the mirror: it leads the list, unnumbered.
+      const task = (held.turns ?? []).find(t => t.n === 0)
+      const turns = (held.turns ?? []).filter(t => t.n !== 0)
       const tail = turns.slice(-SHOWN_TURNS)
       const earlier = (held.count ?? turns.length) - tail.length
       const wide = String(tail.at(-1)?.n ?? 1).length
+      // What the original's environment has counted: edits applied (the ones
+      // that moved more than a line's worth), ones that grew the context, ones
+      // refused, and the nudges given.
+      const env = held.env
+      const counted = [
+        env !== undefined && env.nCtxSyncs > 0 ? `${count(env.nCtxSyncs, 'edit')}${env.nCtxSyncsReal !== env.nCtxSyncs ? ` (${env.nCtxSyncsReal} real)` : ''}${held.applied > 0 ? `, ${held.applied} applied` : ''}` : '',
+        env !== undefined && env.nCtxRejected > 0 ? `${env.nCtxRejected} refused` : '',
+        (held.budget?.nNudges ?? 0) > 0 ? count(held.budget?.nNudges ?? 0, 'nudge') : '',
+      ].filter(Boolean).join(', ')
       return (
         <Box flexDirection="column" marginTop={held.isOn ? 0 : 1} marginBottom={held.isOn ? 1 : 0}>
           <Box flexDirection="row" gap={1}>
@@ -1627,12 +1670,13 @@ export const register: Register = on => {
             )}
           </Box>
           {!held.isOn && quiet('Off. /hstack context lets Claude edit the conversation it reads: shorten what it has used, keep what it needs.')}
-          {held.isOn && quiet(`${count(held.count ?? turns.length, 'turn')}, ~${short(held.tokens ?? 0)} tokens${held.applied > 0 ? `, ${count(held.applied, 'edit')} applied` : ''}`)}
+          {held.isOn && quiet(`${count(held.count ?? turns.length, 'turn')}, ~${short(held.tokens ?? 0)} tokens${counted !== '' ? `, ${counted}` : ''}`)}
           {held.isOn && came !== undefined && (
             <Text color={last?.state === 'rejected' || last?.state === 'void' ? 'warning' : undefined} wrap="wrap">
               {came}
             </Text>
           )}
+          {held.isOn && task !== undefined && quiet(`${' '.repeat(wide)}   ${'task'.padEnd(11)} ${short(task.tokens).padStart(5)}  ${task.says}`)}
           {held.isOn && earlier > 0 && quiet(`… ${count(earlier, 'earlier turn')}`)}
           {held.isOn &&
             tail.map(t => (

@@ -1,24 +1,50 @@
-hstack — third-party notices
+hstack — licences and third-party notices
 
-LIVE CONTEXT
+hstack is licensed under the MIT License (see LICENSE), EXCEPT the files listed under
+"Context Language Models" below, which are a port of third-party code and remain under that
+code's licence, CC BY-NC 4.0. That licence does not permit commercial use.
 
-hstack's live context (hooks/context.ts, hooks/live.ts, lib/live.mjs) implements the method
-of "Context Language Models":
+
+CONTEXT LANGUAGE MODELS  —  CC BY-NC 4.0
+
+    hooks/clm/context_string.ts     from clm/clm_harness/context_utils/context_string.py
+    hooks/clm/edit_gate.ts          from clm/clm_harness/context_env/edit_gate.py
+    hooks/clm/tokens.ts             from clm/clm_harness/utils/tokens.py
+    hooks/clm/budget.ts             from clm/clm_harness/utils/budget.py
+    hooks/clm/env.ts                from clm/clm_harness/context_env/env.py
+    hooks/clm/prompts.ts            from clm/clm_harness/clm_agent/prompts.yaml
+    hooks/clm/parity.fixture.ts     outputs of the code above, recorded
+    hooks/clm.test.ts               includes clm/tests/test_context_string.py, translated
+    test/clm-parity-gen.py          runs the original to record those outputs
+
+These are adapted from https://github.com/facebookresearch/context-language-models
+(revision ca905d7, 2 December 2026), the research code released with:
 
     Rulin Shao, Shannon Zejiang Shen, Junjie Oscar Yin, Yuetai Li, Minheng Wang,
     Hamish Ivison, Radha Poovendran, Nathan Lambert, Teng Xiao, Mike Lewis,
     Wen-tau Yih, Luke Zettlemoyer, Pang Wei Koh. Context Language Models.
     arXiv:2609.37725, 2026.
 
-The method — mirror the model's context to a file, let the model edit the file with ordinary
-tools, and make the edited file its next context — is the paper's. The code here is hstack's
-own, written for Claude Code.
+    Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
+    Licensed under the Creative Commons Attribution-NonCommercial 4.0 International
+    licence. The full text is in hooks/clm/LICENSE.
 
-Its design follows pi-clm (https://github.com/lolipopshock/pi-clm), a Pi extension that
-implements the same method for an interactive coding agent: one block per message; an
-untouched block kept as the host's own message and an edited one lowered to text; tool calls
-kept only in whole pairs; reminders at fractions of a budget, re-armed when the context
-shrinks; a commit at the end of a turn. pi-clm is distributed under the MIT License:
+Changes made: the code was translated from Python to TypeScript; Python's own string,
+rounding and JSON behaviour is reproduced so that a file is read exactly as the original
+reads it; the parts that ran commands in a Harbor sandbox were left out; and a few
+sentences the original writes inline were made fields, so that a host whose session does
+not end at the context limit can say what happens instead. Each file's header lists its
+own changes. No endorsement by the authors or by Meta is implied.
+
+
+PI-CLM  —  MIT
+
+How an edited mirror is carried back to the host's transcript in hooks/context.ts — a turn
+left untouched kept as the host's own message, an edited one lowered to text, tool calls
+kept only in whole pairs, header-like lines in a turn's text held back — follows the
+design of pi-clm (https://github.com/lolipopshock/pi-clm), a Pi extension implementing the
+same method. No pi-clm source is included; its licence notice is reproduced here in
+acknowledgement:
 
     Copyright 2026 Emanuel Casco
 
@@ -37,9 +63,3 @@ shrinks; a commit at the end of a turn. pi-clm is distributed under the MIT Lice
     FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
     OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
     DEALINGS IN THE SOFTWARE.
-
-The paper's research code (https://github.com/facebookresearch/context-language-models) is
-licensed CC BY-NC 4.0, which does not permit commercial use. No source from it is included
-in this repository. What hstack has in common with it is what the paper describes: a mirror
-file with a block per message under a `[[CTX_TURN …]]` header, a `fit` or `shrink` gate on
-the size of an edit, and reminders at fractions of a token budget.

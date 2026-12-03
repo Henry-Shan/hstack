@@ -251,9 +251,14 @@ hstack                                           verified
   a breakdown that cannot be had leaves the bar, which the first live run
   showed it must.
 - **The conversation is the last layer, and the one that moves.** With live
-  context on, the Context card opens on it: how many turns, how big, and one
-  sentence for the last edit — who made it, from what size to what, and
-  whether it is the conversation yet. Under that, the turns, newest last,
+  context on, the Context card opens on it: how many turns and how big, what
+  the ported code has counted — edits, the ones that moved more than a
+  line's worth, the ones refused, the nudges given — and one sentence for
+  the last edit: who made it, from what size to what, and whether it is the
+  conversation yet, and by which road: handed over as the turn ended, or
+  standing in for the engine's summary when the window filled. The task
+  leads the list without a number, because it is protected and not in the
+  mirror. Under that, the turns, newest last,
   each a line: its number, whose it is, its size, how it begins. A turn that
   is no longer what was said but what was kept of it — a note written in a
   message's place — carries a `✎`. That mark is the feature: it is where the
