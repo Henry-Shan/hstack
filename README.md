@@ -2,16 +2,15 @@
 
 A Claude Code plugin that makes Claude verify its own work — and shows you while it does.
 
-Four stages sit in a pane beside the conversation, one line each. A stage is grey until Claude actually does it, then lights up with what it found:
+Three stages sit in a pane beside the conversation, one line each. A stage is grey until Claude actually does it, then lights up with what it found:
 
 ```
 hstack                                           verified
 context ━━━━━━━━━━──────────────────── 34% · 68k of 200k
 ─────────────────────────────────────────────────────────
 1: ● Context 2 instruction files
-2: ○ Map     not consulted · graph is 6 commits old
-3: ● Checks  3 checks passed                          12s
-4: ● Verify  1 journey passed                        0.2s
+2: ● Checks  3 checks passed                          12s
+3: ● Verify  1 journey passed                        0.2s
              ui ✓  api ✓  data ✓
 ╭───────────────────────────────────────────────────────╮
 │ Verify  the change, driven in a real browser          │
@@ -31,7 +30,7 @@ context ━━━━━━━━━━──────────────
 ╰───────────────────────────────────────────────────────╯
 ```
 
-The four rows never move. One stage at a time is shown in full in the card under them. The card follows what is happening; to read another stage, click its row or press its number while the pane has the focus (ctrl+x, tab). Pressing the same one again closes the card.
+The rows never move. One stage at a time is shown in full in the card under them. The card follows what is happening; to read another stage, click its row or press its number while the pane has the focus (ctrl+x, tab). Pressing the same one again closes the card.
 
 A journey's steps are in plain words: `page.getByRole('button', { name: 'Save' }).click()` reads `click "Save"`. A quoted word is text the test wrote out; a bare one, like `name` above, is a value it computed. A line hstack cannot put into words for certain is shown as written.
 
@@ -41,9 +40,8 @@ Colour is spent on two things only: the dot that says a stage happened, and what
 hstack                                            failing
 ─────────────────────────────────────────────────────────
 1: ● Context 2 instruction files
-2: ○ Map     not consulted · graph is 6 commits old
-3: ● Checks  3 checks passed                          12s
-4: ● Verify  1 of 1 journey failed                   0.2s
+2: ● Checks  3 checks passed                          12s
+3: ● Verify  1 of 1 journey failed                   0.2s
              ui ✓  api ✓  data ✗
 ╭───────────────────────────────────────────────────────╮
 │ Verify  the change, driven in a real browser          │
@@ -82,19 +80,18 @@ A result stays lit until Claude edits a file again — that is when it stops bei
 | Stage | Lights up when | In the terms of the verification pyramid |
 |---|---|---|
 | **Context** | the project's instruction files are loaded | the codebase as the agent's input |
-| **Map** | Claude consults the code graph instead of reading forty files | the codebase as the agent's input |
 | **Checks** | the project's own lint, type-check and tests run on what the turn changed | static analysis, and the tests that need no running app |
 | **Verify** | a browser drives the app through a Playwright journey, and the screen, the wire and the store each say it worked | runtime verification |
 
 **You do not run any of it, and the pane has nothing to run.** Someone pressing "run the journeys" out of nowhere has no task to verify; only the agent that just changed something knows which journey covers it. So verification is the agent's own closing workflow. Claude is told, in terms of what the project actually has:
 
-1. **Checks** — `hstack check`: the project's checks on what this turn changed. Fix and repeat until it passes.
-2. **Verify** — if the app changed, `hstack prove <journey file>`: the journey that covers the change, driven in a browser. Write one if none does.
-3. Report what each step showed.
+1. **Checks** — `hstack check`: the project's checks on what this turn changed. Fix and repeat until it passes. Every time.
+2. **Verify** — when the task was medium or hard and changed what a user can do or see: `hstack prove <journey file>`, the journey that covers the change, driven in a browser. Write one if none does. For a small change, skip it.
+3. Report what each step showed, and say plainly whether a browser checked it.
 
 hstack approves those two commands itself, so the workflow does not stop to ask you to click "allow". It approves exactly them — `hstack check; anything-else` is not `hstack check` — and they do nothing the end-of-turn gate does not already do unasked: run this project's own checks and journeys. `"autoApprove": false` in `.hstack.json` turns that off.
 
-A gate re-checks when the turn ends and sends Claude back for whatever was skipped, so the workflow does not depend on Claude remembering it. What a turn skipped stays grey, which is the point of drawing all four.
+A gate runs when the turn ends. If Claude left edits and did not run the checks, the gate runs them, and it sends Claude back for a check that fails or a journey that ran and failed — so the checks do not depend on Claude remembering them. Whether to open a browser is Claude's judgement, because only the agent that made a change knows what size it was; what a turn skipped stays grey, which is the point of drawing every stage.
 
 ## Install
 
@@ -126,7 +123,7 @@ To watch it work before installing anything, clone the repository and run `bash 
 
 **Stays out of the way.** A turn that edited nothing costs about a tenth of a second. Nothing runs outside a git repository.
 
-**Asks for proof, once.** Where a project has Playwright, a turn that changed the app and ran no journey is sent back to prove it: run the journey that covers the change, write one if none does, or say why none is needed. A journey that ran and failed is sent back with the failing step and its screenshot. Code edited after the journey ran makes the evidence stale, and it is asked for again. `"proof": false` switches this off.
+**A browser run is Claude's call, unless you say otherwise.** Where a project has Playwright, Claude runs the journey that covers its change when the task was big enough to be worth a browser, and its report says whether it did. A journey that ran and failed is always sent back, with the failing step. A journey Claude writes to verify a change is an ordinary Playwright test in your project: it stays, and runs with the rest of your end-to-end suite. `"proof": "required"` makes the gate insist — a turn that changed the app and ran no journey is sent back for one, once — and `"proof": false` leaves journeys out of it altogether.
 
 **Shows Playwright runs step by step.** Each test becomes a journey in the pane: the test's own lines as steps, the one that failed with what was expected and what came back, and — with the fixture from the `prove` skill — what was seen on the screen, on the wire and in the store, plus a screenshot. This covers suites hstack runs and any `npx playwright test` Claude runs itself. A whole browser suite is not run at the end of every turn — the agent runs the journey that covers its change — unless you say otherwise in `.hstack.json`.
 
@@ -139,7 +136,7 @@ To watch it work before installing anything, clone the repository and run `bash 
 
 That is all there is for you to do. `hstack` is also a command on the agent's PATH — `hstack check` and `hstack prove` are its closing steps — and you can use it to look: `hstack list` shows every check and where it came from, `hstack status` the last run.
 
-Three skills come with it: **verify** (run and read the checks), **map** (a code graph of the project, via [graphify](https://github.com/Graphify-Labs/graphify)) and **prove** (a Playwright fixture that asserts a feature reached the screen, the wire and the store).
+Two skills come with it: **check** (run and read the checks) and **prove** (a Playwright fixture that asserts a feature reached the screen, the wire and the store).
 
 ## Configuring it
 
@@ -154,11 +151,13 @@ Only for what cannot be derived. `.hstack.json` at the repository root:
   "runAtGate": ["e2e"],
   "skip": ["test:mobile"],
   "maxAttempts": 3,
-  "proof": true,
+  "proof": "optional",
   "autoApprove": true,
   "gate": true
 }
 ```
+
+`proof` is `"optional"` (the default: a browser run is the agent's call), `"required"` (the gate asks for one when the app changed) or `false`.
 
 A check whose command runs Playwright is a journey: it runs at the end of a turn like any other configured check, and its steps are drawn. `runAtGate` does the same for a suite hstack found by itself.
 
@@ -168,7 +167,7 @@ A check whose command runs Playwright is a journey: it runs at the end of a turn
 - `build` is never derived: too slow for the end of every turn. Add it under `checks` if you want it.
 - The pane needs a Claude Code recent enough to load mods. On an older one the gate still works; you just do not get the pane.
 - Journey steps come from a reporter added to Playwright through its `PW_TEST_REPORTER` variable, tested with Playwright 1.63. Where that does not load, the suite still runs and still gives its verdict; it is just one line.
-- The screenshot is drawn in the pane only by terminals with a graphics protocol (kitty, Ghostty, recent iTerm2). Elsewhere it is a link.
+- Screenshots are shown in a browser, not in the pane. The frame for each step needs the fixture from the `prove` skill and Chromium; without them every step shows the final screen.
 - Verified on macOS. Linux should behave the same; Windows is untested.
 
 ## Works well with

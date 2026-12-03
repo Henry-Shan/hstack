@@ -7,14 +7,14 @@ Tan's setup: nothing is trusted because prose says so.
 It was worked out inside one real project first (eight pull requests, five
 components) and then rebuilt here from scratch to work in any repository.
 
-## What is built — v0.3.0
+## What is built — v0.4.0
 
 | Part | Where | What it is |
 |---|---|---|
 | Engine | `bin/hstack`, `lib/` | derives a repo's checks, runs them, decides whether a turn may end |
 | Gate | `hooks/hooks.json` | two command hooks: note where the turn began, check where it ended |
 | Pane | `hooks/register.tsx` | the run drawn live, with buttons and `/hstack` |
-| Skills | `skills/` | `check`, `map`, `prove` |
+| Skills | `skills/` | `check`, `prove` |
 | Fixture | `templates/` | the three-channel Playwright fixture, and a self-test for it |
 | Journeys | `lib/pw-reporter.cjs`, `lib/journey.mjs` | a Playwright run as tests and steps, for the pane |
 | Words | `lib/words.mjs` | a line of a test as a person would say it |
@@ -37,6 +37,13 @@ cells, which came out blurry and then scrambled in the terminal that
 mattered; they are now shown in a browser, on a page `hstack view` writes.
 The pane also gained a full-window layout, an editor for the instruction
 files, and the context window as a bar.
+
+0.4.0 removed the map — a stage for consulting a code graph, which
+nothing enforced and which was not wanted — leaving three stages. And a
+browser run became the agent's call by default: the gate still sends back a
+journey that ran and failed, but asks for one only where a project sets
+`"proof": "required"`. The person's reasoning: a journey is worth running
+after a medium or hard task, not after every edit.
 
 ## Decisions, and why
 
@@ -86,7 +93,7 @@ lists them instead.
 
 ## Verified, and how
 
-- 145 engine tests, 30 pane tests on four surfaces and 9 fixture tests in a
+- 149 engine tests, 33 pane tests on four surfaces and 9 fixture tests in a
   real browser — all five of hstack's own checks, run with `hstack check --all`
 - `claude plugin validate .` passes; the pane type-checks with `tsc -p .`
 - a Turborepo monorepo with two Go modules: 14 checks derived with no
@@ -134,6 +141,12 @@ lists them instead.
   failed step and the observer that caught it in red; `v` and a step pressed
   in a live pane, with a stand-in for the system's opener so that no window
   was opened by a test
+- the browser as the agent's call, in two live turns with nothing pre-approved:
+  a one-line comment — Claude ran the checks, skipped the browser, said in
+  its report that no browser had looked, and the gate let the turn end; then a
+  new button with a new endpoint — Claude ran the checks, wrote a journey for
+  it in the project's own test directory, ran it and the existing one, checked
+  again and reported, with no permission prompt in either
 - a real project's credential-free Playwright tests through the reporter, after
   finding that `CI=1` made that project's suite refuse a running dev server
 

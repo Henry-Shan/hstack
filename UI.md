@@ -52,16 +52,15 @@ animation.
 
 ## The layout
 
-Four rows that never move, and one card under them. From a live session at 180
+Three rows that never move, and one card under them. From a live session at 180
 columns, before any work:
 
 ```
 hstack
 ─────────────────────────────────────────────────────────
 1: ● Context 2 instruction files
-2: ○ Map     not consulted · no graph yet
-3: ○ Checks  not run yet · 1 check
-4: ○ Verify  no browser run yet
+2: ○ Checks  not run yet · 1 check
+3: ○ Verify  not run · optional
              ui ·  api ·  data ·
 ```
 
@@ -72,9 +71,8 @@ ran the journey, and checked again:
 hstack                                           verified
 ─────────────────────────────────────────────────────────
 1: ● Context 2 instruction files
-2: ○ Map     not consulted · no graph yet
-3: ● Checks  1 check passed                          0.3s
-4: ● Verify  1 journey passed                        0.2s
+2: ● Checks  1 check passed                          0.3s
+3: ● Verify  1 journey passed                        0.2s
              ui ✓  api ✓  data ✓
 ╭───────────────────────────────────────────────────────╮
 │ Verify  the change, driven in a real browser          │
@@ -95,10 +93,11 @@ hstack                                           verified
 ╰───────────────────────────────────────────────────────╯
 ```
 
-- **Four stages, in words nobody has to ask about.** Context, Map, Checks,
+- **Three stages, in words nobody has to ask about.** Context, Checks,
   Verify. The first version had five under names of its own — briefing, map,
   pre-flight, clicker, proof — and the person it was built for asked what the
-  last three meant. Checks and Verify are the two tiers of the pyramid the
+  last three meant. The map, a stage lit when Claude consulted a code graph,
+  was dropped later: nothing held anyone to it, and it was not wanted. Checks and Verify are the two tiers of the pyramid the
   whole thing grew out of: cheap deterministic analysis, and running the thing.
   Clicker and proof were one act seen twice, the doing and the evidence, so
   they are one stage: the row says how the journeys went, the line under it
@@ -109,7 +108,7 @@ hstack                                           verified
   the rows are a fixed list and detail goes in one card beneath them.
 - **One stage in the card at a time.** The card follows what is happening: a
   failure first, then whatever is running, then the last thing that ran.
-  Before anything has happened there is no card, only four rows.
+  Before anything has happened there is no card, only the rows.
 - **A pick is kept.** Click a row, or press its number while the pane has the
   focus, and that stage has the card — through Claude's edits and through
   runs that pass. It is given up when a new piece of work starts, and when
@@ -140,9 +139,7 @@ hstack                                           verified
   included — so results were lit only while nobody was looking.
 - **Grey is not blank**: `stale · 1 of 3 checks failed`, and the card for a
   stale stage says `from before the last edit`.
-- **Context stays lit**: instructions are loaded for the session. **Map** is
-  lit per turn: it is consulted for a piece of work, not for a state of the
-  code.
+- **Context stays lit**: instructions are loaded for the session.
 - **A check is one line**: what it is, how it went in its own words —
   `Tests 1324 passed (1324)` — or the command where it has none, and how long
   it took. A tick alone does not say whether two tests ran or two thousand.
@@ -195,7 +192,7 @@ hstack                                           verified
   it and says how to leave, so the pane's own title is dropped there.
 - **The whole window is laid out for the window.** Its first layout kept the
   docked column at its docked width and put the picture beside it; with no
-  picture — a session with no browser suite — that was four rows in the
+  picture — a session with no browser suite — that was a few rows in the
   corner of an empty screen, and the person said so. Now the bar runs across
   the top with the verdict at its end, the stages are a rail on the left, and
   the card fills the rest to the bottom edge, its contents sized to that
@@ -252,17 +249,16 @@ pane starts at the end of a turn, not inferred from watching tool calls. The
 pane therefore shows the run that decides the turn, not a second one.
 
 The stages are lit from what Claude does, not from what it is told to do: an
-instruction file as Claude Code loads it, a `graphify` command or a read of the
-graph's report, the engine's stream for the checks, the journal of a Playwright
-run for verify. Each of Claude's edits advances a revision
+instruction file as Claude Code loads it, the engine's stream for the checks,
+the journal of a Playwright run for verify. Each of Claude's edits advances a revision
 counter; a run carries the revision it started at, and is lit while that is
 still the current one.
 
 Claude is given the workflow by one section added to its system prompt,
 written from what the project has: checks (`hstack check`), then verify
-(`hstack prove` on the journey that covers the change), then the report — with no map mentioned
-where there is none, no browser where there is no Playwright, and nothing at
-all where hstack has nothing to do. Run by Claude, `hstack check` is the
+(`hstack prove` on the journey that covers the change, when the task was big
+enough to be worth a browser), then the report — with no browser where there
+is no Playwright, and nothing at all where hstack has nothing to do. Run by Claude, `hstack check` is the
 gate's own run made early: scoped to the turn, judged against what was already
 failing, and found again by the gate when the turn ends instead of repeated.
 The pane shows it running, then what it found.

@@ -37,7 +37,7 @@ Output is a row per check, then each failure's output, then the verdict on the l
 - `note:` lines name checks CI runs that hstack does not mirror. They are information, not failures.
 - A Playwright suite (`e2e`) is found but not run by a plain `hstack check` or by the gate: it is slow and usually needs a running app. Ask for it with `--kind e2e` or `--all`. Its failures list the failing test's steps, the failing step's expected and received, and the path of a screenshot — read the screenshot when the cause is not obvious from the step.
 
-- After the checks, it may say proof is owed: "the checks pass, but this turn changed the app and nothing has shown it working in a browser". That is the next step, not a failure of this one — see the prove skill — and `hstack check` exits 0 once the journey has run and passed.
+- After the checks it may add a line beginning `browser:` — no journey has run this turn. That is not a failure and it exits 0: whether this change is worth a browser is yours to judge (see the prove skill). In a project that requires one (`"proof": "required"`) it says instead that proof is owed, and exits 1 until a journey has run and passed.
 
 ## The gate at the end of a turn
 
@@ -46,7 +46,7 @@ When a turn leaves edits behind and you did not run `hstack check`, hstack runs 
 - Its message lists only failures that are new since the turn began. `~ already failing` means the check was red before this turn and is no worse: not yours to fix, and not a reason to stop.
 - If a failure it sends you was there before your change, say so plainly and stop. Do not work around it, and do not edit it away.
 - Never pause the gate, add a check to `skip`, or loosen a check's command to get past a failure unless the user asks for exactly that.
-- Where the project has Playwright and the turn changed app code, the gate also asks for proof in a browser, once: "the checks pass, but … nothing has shown it working". Answer it by running the journey that covers the change (see the prove skill). If the change really needs none — a comment, a type, a config value nothing renders — say so and stop; you are not asked again. Never set `"proof": false` to get past it.
+- A journey you ran that failed is sent back like a failing check: fix the code, or the journey if the journey is what is wrong, and run it again. Where the project requires a browser run (`"proof": "required"`), a turn that changed app code and ran none is also sent back for one, once.
 
 ## Adding or changing checks
 

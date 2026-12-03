@@ -71,7 +71,7 @@ export type HstackLive = HstackJourney & {
   isRunning?: boolean
 }
 
-export type HstackStageName = 'context' | 'map' | 'checks' | 'verify'
+export type HstackStageName = 'context' | 'checks' | 'verify'
 
 /** What the gate concluded about showing the change working in a browser. */
 export type HstackProofVerdict = {
@@ -85,7 +85,11 @@ export type HstackProject = {
   instructions: { label: string; path: string }[]
   checks: string[]
   journeys: { name: string; cwd: string }[]
-  map: { installed: boolean; exists: boolean; commitsSince?: number | null }
+  /**
+   * Whose call a browser run is: `optional`, the agent's; `required`, the
+   * gate's, which then asks for one; `off`, nobody's.
+   */
+  verify: 'optional' | 'required' | 'off'
 }
 
 /** Which stages Claude has actually used, and when. */
@@ -95,8 +99,6 @@ export type HstackStages = {
    * code as it stands — while no edit has been made since it ran.
    */
   rev: number
-  /** Counts turns: the map is lit when it was consulted in the current one. */
-  turn: number
   /** Claude is running the checks itself right now. */
   isChecking?: boolean
   /**
@@ -110,8 +112,6 @@ export type HstackStages = {
   file?: string
   /** Instruction files heard loading in this session, as absolute paths with a label. */
   instructions: { label: string; path: string }[]
-  /** The last use of the code map. */
-  map?: { what: string; turn: number }
 }
 
 /** An instruction file open for editing in the pane. */

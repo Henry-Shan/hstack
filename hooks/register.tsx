@@ -1,8 +1,7 @@
-// The hstack pane: four stages, always on screen, each lit only when Claude
+// The hstack pane: three stages, always on screen, each lit only when Claude
 // has actually done it.
 //
 //   Context   the project's instructions are loaded
-//   Map       the code graph was consulted
 //   Checks    the project's own checks ran on what changed: static analysis,
 //             and the tests that run without the app
 //   Verify    the change was driven in a real browser, and the screen, the
@@ -13,6 +12,8 @@
 // first drawn as three stages under names of hstack's own — pre-flight,
 // clicker, proof — which the person it was built for had to ask the meaning
 // of. A stage name nobody has to ask about is worth more than a clever one.
+// There was a fourth stage, Map, lit when Claude consulted a code graph; it
+// was nothing hstack could hold anyone to, and it was removed.
 //
 // Grey means it has not happened for the code as it stands. A check or a
 // journey stays lit until Claude edits a file again, because that is the
@@ -52,14 +53,14 @@ const PANE = 'hstack'
 const TITLE = 'hstack'
 
 const IDLE: HstackRun = { phase: 'idle', trigger: 'gate', checks: [], journeys: [], unavailable: [], notes: [], changed: 0 }
-const NO_STAGES: HstackStages = { rev: 0, turn: 0, instructions: [] }
+const NO_STAGES: HstackStages = { rev: 0, instructions: [] }
 
 // Change a tag when the value's fields change: what an earlier version stored
 // outlives a reload, and the tag is what declines it.
 const run = atom({ plugin: 'hstack', key: 'run' } as const, IDLE, { shape: 'run-4' })
 const live = atom({ plugin: 'hstack', key: 'live' } as const, null, { shape: 'live-3' })
-const project = atom({ plugin: 'hstack', key: 'project' } as const, null, { shape: 'project-1' })
-const stages = atom({ plugin: 'hstack', key: 'stages' } as const, NO_STAGES, { shape: 'stages-3' })
+const project = atom({ plugin: 'hstack', key: 'project' } as const, null, { shape: 'project-2' })
+const stages = atom({ plugin: 'hstack', key: 'stages' } as const, NO_STAGES, { shape: 'stages-4' })
 const usage = atom({ plugin: 'hstack', key: 'usage' } as const, null, { shape: 'usage-1' })
 const doc = atom({ plugin: 'hstack', key: 'doc' } as const, null, { shape: 'doc-1' })
 const isPaused = atom({ plugin: 'hstack', key: 'isPaused' } as const, false)
@@ -294,16 +295,16 @@ async function sync($: Engine, isFresh = false): Promise<void> {
   try {
     const { exitCode, stdout } = await $.process.run(['node', engine($), 'project'], { timeoutMs: 20_000 })
     if (exitCode !== 0) return
-    const facts = JSON.parse(stdout) as Partial<HstackProject> & { paused?: boolean } & Recorded
+    const facts = JSON.parse(stdout) as Partial<Omit<HstackProject, 'verify'>> & { paused?: boolean; proof?: unknown } & Recorded
     // Every field defaulted: the pane draws from this on every render, and a
     // missing one must cost a detail, not the whole drawing. hstack's own
-    // checks caught exactly that — `facts.map.installed` on an answer with no
-    // map took the pane down to nothing.
+    // checks caught exactly that — a field read off an answer that did not
+    // carry it took the pane down to nothing.
     await update($, project, () => ({
       instructions: facts.instructions ?? [],
       checks: facts.checks ?? [],
       journeys: facts.journeys ?? [],
-      map: { installed: facts.map?.installed === true, exists: facts.map?.exists === true, commitsSince: facts.map?.commitsSince ?? null },
+      verify: facts.proof === 'required' ? ('required' as const) : facts.proof === 'off' || facts.proof === false ? ('off' as const) : ('optional' as const),
     }))
     await update($, isPaused, () => facts.paused === true)
     if (facts.paused === true) $.ui.status('gate paused')
@@ -655,12 +656,6 @@ async function follows($: Engine): Promise<void> {
   })
 }
 
-/** Note that the code map was consulted this turn, and what was asked of it. */
-async function usedMap($: Engine, what: string): Promise<void> {
-  await update($, stages, s => ({ ...s, map: { what: what.slice(0, 80), turn: s.turn } }))
-  await show($)
-}
-
 /**
  * What Claude is told: the workflow that closes a task, written from what this
  * project has.
@@ -668,32 +663,44 @@ async function usedMap($: Engine, what: string): Promise<void> {
  * Verification is the agent's job, done as the last part of the task — not a
  * button the person presses afterwards, and not a surprise at the end of the
  * turn. So it is given as steps, in order, with the commands. Only what is
- * true here is said: no map where there is no graph, no browser where there
- * is no Playwright. Null when hstack has nothing to do in this project.
+ * true here is said: no browser where there is no Playwright. Null when
+ * hstack has nothing to do in this project.
+ *
+ * The checks are for every change. The browser is not: a journey takes its
+ * minutes and is worth them on a change of some size, and whether this was
+ * one is a judgement only the agent that made it can make. So by default the
+ * second step is offered, with the rule of thumb the person gave — a medium
+ * or hard task — and the one thing asked in return is that the report says
+ * whether a browser looked. A project that wants it every time says so
+ * (`"proof": "required"`), and is then told so here.
  */
 function guidance(p: HstackProject | null): string | null {
   if (p === null) return null
-  if (p.checks.length === 0 && p.journeys.length === 0 && !p.map.exists) return null
+  if (p.checks.length === 0 && p.journeys.length === 0) return null
+  const hasBrowser = p.journeys.length > 0 && p.verify !== 'off'
   const steps: string[] = []
-  if (p.checks.length > 0 || p.journeys.length > 0) {
-    const names = p.checks.length > 0 ? ` (${p.checks.slice(0, 6).join(', ')})` : ''
-    steps.push(`Checks — run \`hstack check\`. It runs this project's checks${names} on what you changed this turn. Fix what it reports and run it again until it passes. A check marked "already failing" was red before you started and is not yours to fix.`)
-  }
-  if (p.journeys.length > 0) {
+  const names = p.checks.length > 0 ? ` (${p.checks.slice(0, 6).join(', ')})` : ''
+  steps.push(`Checks — run \`hstack check\`. It runs this project's checks${names} on what you changed this turn. Fix what it reports and run it again until it passes. A check marked "already failing" was red before you started and is not yours to fix.`)
+  if (hasBrowser) {
     const where = p.journeys[0]?.cwd !== undefined && p.journeys[0].cwd !== '.' ? ` (the journeys live under ${p.journeys[0].cwd})` : ''
-    steps.push(`Verify — if you changed app code, drive it in a browser: run the journey that covers the change with \`hstack prove <journey file>\`${where}. If none covers it, write one with the prove skill. Fix and run again until it passes, then run \`hstack check\` once more. It tells you when this step is owed.`)
+    const how = `run the journey that covers the change with \`hstack prove <journey file>\`${where}. If none covers it, write one with the prove skill; it stays in the project as an end-to-end test. A journey that fails is yours to fix: fix and run it again until it passes, then run \`hstack check\` once more.`
+    steps.push(
+      p.verify === 'required'
+        ? `Verify — if you changed app code, drive it in a browser: ${how} \`hstack check\` tells you when this step is owed.`
+        : `Verify, when the task was medium or hard — if it changed what a user of the app can do or see, drive it in a browser: ${how} For a small change, skip this step.`,
+    )
   }
-  const lines = ['hstack is installed. A pane shows the person four stages — context, map, checks, verify — and each lights up only when you actually do it.']
-  if (steps.length > 0) {
-    lines.push('Finish every task that changes code with this workflow, in order, before you report the task done. Do it without being asked; the person should never have to run any of it. Run each command exactly as written and alone: nothing before it, nothing appended, no `&&`, pipe or redirect. Its last line is the verdict, and only written that way does it run without stopping to ask the person for permission. Find a journey file with your file tools first, not inside the same command.')
-    steps.push('Report what you changed and what each step showed.')
-    steps.forEach((step, i) => lines.push(`${i + 1}. ${step}`))
-    lines.push('When you stop, a gate re-checks and sends you back for whatever was skipped.')
-  }
-  if (p.map.exists) {
-    const age = p.map.commitsSince ? ` It is ${count(p.map.commitsSince, 'commit')} old; \`hstack map build\` refreshes it in under a minute.` : ''
-    lines.push(`Before a change that crosses modules, ask the code graph instead of reading many files: \`graphify explain "<symbol>"\`, \`graphify path "<a>" "<b>"\`.${age}`)
-  }
+  steps.push(hasBrowser && p.verify !== 'required' ? 'Report what you changed and what each step showed, and say plainly whether a browser checked it or not.' : 'Report what you changed and what each step showed.')
+  const lines = [
+    `hstack is installed. A pane shows the person ${hasBrowser ? 'three stages — context, checks, verify' : 'its stages — context, checks'} — and each lights up only when you actually do it.`,
+    'Finish every task that changes code with this workflow, in order, before you report the task done. Do it without being asked; the person should never have to run any of it. Run each command exactly as written and alone: nothing before it, nothing appended, no `&&`, pipe or redirect. Its last line is the verdict, and only written that way does it run without stopping to ask the person for permission. Find a journey file with your file tools first, not inside the same command.',
+  ]
+  steps.forEach((step, i) => lines.push(`${i + 1}. ${step}`))
+  lines.push(
+    hasBrowser && p.verify !== 'required'
+      ? 'When you stop, a gate runs the checks if you did not, and sends you back for a check that fails or a journey that ran and failed.'
+      : 'When you stop, a gate re-checks and sends you back for whatever was skipped.',
+  )
   return lines.join('\n')
 }
 
@@ -701,7 +708,7 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'hstack',
-      description: "Show hstack's four stages in a pane; pause or resume its end-of-turn gate",
+      description: "Show hstack's stages in a pane; pause or resume its end-of-turn gate",
       argumentHint: '[pause|resume]',
     })
     const started = await next(e)
@@ -722,13 +729,11 @@ export const register: Register = on => {
     return { text: 'Pane opened.' }
   })
 
-  // A turn of Claude's own — not a slash command, which starts none. The map is
-  // a thing consulted per piece of work, so it is lit per turn. The facts are
-  // read again too: the session may have moved to another project, and grey
+  // A turn of Claude's own — not a slash command, which starts none. The facts
+  // are read again: the session may have moved to another project, and grey
   // lines describing the last one would be wrong about this one.
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
-      await update($, stages, s => ({ ...s, turn: s.turn + 1 }))
       await follows($)
       void sync($)
       void meter($)
@@ -792,10 +797,8 @@ export const register: Register = on => {
     return { sections: [...composed.sections, { id: 'hstack:stages', text, scope: 'session' as const }] }
   })
 
-  // MAP, CHECKS and VERIFY, from the commands Claude runs.
+  // CHECKS and VERIFY, from the commands Claude runs.
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
-    const asked = /(?:^|[\s;&|(])(graphify\s+(?:explain|path|query)\b[^|;&\n]*|hstack\s+map(?:\s+build)?)/.exec(e.command)
-    if (asked?.[1] !== undefined) void usedMap($, asked[1].trim())
     // CHECKS, when Claude runs them as the closing step of its own task: lit
     // as running while the command is, and then with what it found. `verify`
     // is the command's older name.
@@ -818,18 +821,6 @@ export const register: Register = on => {
     // An npm script can be a browser run without saying so: ask afterwards.
     if (!isBrowser && /\be2e\b|\btest\b/i.test(e.command)) void refreshLive($)
     return ran
-  }).catch(($, e, next) => next(e))
-
-  on('tool.call', { tool: 'Read' }, async ($, e, next) => {
-    if (e.file_path.includes('graphify-out/')) void usedMap($, `read ${e.file_path.split('/').pop() ?? 'the graph'}`)
-    return next(e)
-  }).catch(($, e, next) => next(e))
-
-  // The graph's own tools, where a project serves them over MCP.
-  on('tool.call', async ($, e, next) => {
-    const tool = String(e.tool)
-    if (tool.startsWith('mcp__') && tool.toLowerCase().includes('graphify')) void usedMap($, tool.split('__').pop() ?? tool)
-    return next(e)
   }).catch(($, e, next) => next(e))
 
   // The person closed the pane: do not put it back on the next run. /hstack does.
@@ -889,7 +880,6 @@ export const register: Register = on => {
     // What is on disk for this directory, then anything heard loading that is
     // not already among it — a nested file, reached only as work got there.
     const files = [...onDisk, ...st.instructions.filter(b => !onDisk.some(i => i.path === b.path))]
-    const mapNow = st.map !== undefined && st.map.turn === st.turn ? st.map : undefined
     const proofVerdict = runIsCurrent ? r.proof : undefined
 
     type Tone = 'off' | 'on' | 'busy' | 'good' | 'bad' | 'warn'
@@ -902,20 +892,6 @@ export const register: Register = on => {
     // ── context
     const contextTone: Tone = files.length > 0 ? 'on' : 'off'
     const contextLine = files.length > 0 ? count(files.length, 'instruction file') : 'no CLAUDE.md or AGENTS.md here'
-
-    // ── map
-    const mapStatus =
-      facts === null
-        ? ''
-        : !facts.map.installed
-          ? 'graphify is not installed'
-          : !facts.map.exists
-            ? 'no graph yet'
-            : facts.map.commitsSince
-              ? `graph is ${count(facts.map.commitsSince, 'commit')} old`
-              : 'graph is up to date'
-    const mapTone: Tone = mapNow !== undefined ? 'on' : 'off'
-    const mapLine = mapNow !== undefined ? `asked: ${mapNow.what}` : mapStatus === '' ? 'not consulted' : `not consulted · ${mapStatus}`
 
     // ── checks
     // Grey, but not blank: a stage that is no longer about the code as it
@@ -961,7 +937,13 @@ export const register: Register = on => {
       },
       { name: 'data', mark: mark(done.some(t => isBad(t) && t.proof?.data?.stored.some(d => !d.ok) === true), done.some(t => t.proof?.data?.stored.some(d => d.ok) === true)) },
     ]
-    const asked = proofVerdict !== undefined && (proofVerdict.state === 'none' || proofVerdict.state === 'stale')
+    // "Asked" is the gate having asked: where a browser run is required, or
+    // where the turn was sent back for one. Where it is the agent's call, a
+    // turn that ran none was asked for nothing — the first live run after the
+    // change drew a skipped, optional step in amber as "asked for a browser
+    // run", which was the old rule showing through.
+    const asked =
+      (facts?.verify === 'required' || r.why === 'proof') && proofVerdict !== undefined && (proofVerdict.state === 'none' || proofVerdict.state === 'stale')
     const verifyTone: Tone = browserRunning ? 'busy' : tests.length === 0 ? (asked ? 'warn' : 'off') : badTests > 0 || channels.some(c => c.mark === '✗') ? 'bad' : 'good'
     const verifyLine = browserRunning
       ? `${done.length} done · ${tests.find(t => t.status === 'running')?.title ?? 'starting'}`
@@ -974,7 +956,9 @@ export const register: Register = on => {
             ? `stale · ${earlierBad > 0 ? `${earlierBad} of ${count(earlier.length, 'journey')} failed` : `${count(earlier.length, 'journey')} passed`}`
             : facts !== null && facts.journeys.length === 0
               ? 'no Playwright here'
-              : 'no browser run yet'
+              : facts !== null && facts.verify === 'optional'
+                ? 'not run · optional'
+                : 'no browser run yet'
         : badTests > 0
           ? `${badTests} of ${count(tests.length, 'journey')} failed`
           : `${count(tests.length, 'journey')} passed`
@@ -1027,11 +1011,10 @@ export const register: Register = on => {
     // ── the rows: four, in the same place whatever happens
     // A row is a button and a number key. Pressing it puts that stage in the
     // card below; nothing above the card ever moves.
-    const NAMES: Record<HstackStageName, string> = { context: 'Context', map: 'Map', checks: 'Checks', verify: 'Verify' }
-    const KEYS: Record<HstackStageName, string> = { context: '1', map: '2', checks: '3', verify: '4' }
+    const NAMES: Record<HstackStageName, string> = { context: 'Context', checks: 'Checks', verify: 'Verify' }
+    const KEYS: Record<HstackStageName, string> = { context: '1', checks: '2', verify: '3' }
     const ABOUT: Record<HstackStageName, string> = {
       context: 'the instructions Claude is working under',
-      map: 'the code graph, when Claude consults it',
       checks: 'lint, types and tests on what this turn changed',
       verify: 'the change, driven in a real browser',
     }
@@ -1240,14 +1223,6 @@ export const register: Register = on => {
         </Box>
       )
 
-    const mapBody = () => (
-      <Box flexDirection="column">
-        {mapNow !== undefined && <Text wrap="truncate-end">asked: {mapNow.what}</Text>}
-        {mapNow === undefined && quiet('not consulted this turn')}
-        {mapStatus !== '' && quiet(mapStatus)}
-      </Box>
-    )
-
     const ciOnly = r.notes.map(n => /^CI runs `([^`]+)`/.exec(n)?.[1]).filter((x): x is string => x !== undefined)
     const otherNotes = r.notes.filter(n => !/^CI runs `/.test(n))
     const checksBody = () => (
@@ -1291,7 +1266,9 @@ export const register: Register = on => {
                 : 'The app changed and no journey has run since. Claude was asked for one.'
               : facts !== null && facts.journeys.length === 0
                 ? 'No Playwright suite here.'
-                : 'Claude runs the journey that covers a change once the checks pass.',
+                : facts !== null && facts.verify === 'optional'
+                  ? 'Optional: Claude runs the journey that covers a change when the task was big enough to be worth a browser, and says in its report whether it did.'
+                  : 'Claude runs the journey that covers a change once the checks pass.',
           )}
         {allTests.length > 0 && journeysNow.length === 0 && quiet('from before the last edit')}
         {allTests.length > 1 &&
@@ -1372,7 +1349,6 @@ export const register: Register = on => {
     const rows = (
       <Box flexDirection="column">
         {stageRow('context', contextTone, contextLine, '')}
-        {stageRow('map', mapTone, mapLine, '')}
         {stageRow('checks', checksTone, checksLine, checksTime)}
         {stageRow('verify', verifyTone, verifyLine, verifyTime)}
         {hasBrowser && (
@@ -1405,7 +1381,6 @@ export const register: Register = on => {
           <Box flexGrow={1}>{quiet(ABOUT[stage])}</Box>
         </Box>
         {stage === 'context' && contextBody()}
-        {stage === 'map' && mapBody()}
         {stage === 'checks' && checksBody()}
         {stage === 'verify' && verifyBody()}
       </Box>

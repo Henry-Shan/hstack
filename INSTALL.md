@@ -19,7 +19,22 @@ claude plugin install hstack --marketplace Henry-Shan/hstack
 
 If it answers that the repository cannot be read, the repository is private and this machine has no git credential for it: say so and stop. Otherwise ask the person to run `/reload-plugins` in their session (or start a new one) — a running session does not pick up a new plugin by itself.
 
-## 3. Confirm it works, in the project they care about
+## 3. Keep it up to date (ask first)
+
+Claude Code updates a plugin by itself only if its marketplace has auto-update on, and for a marketplace that is not Anthropic's own that is off until someone turns it on. Ask the person whether they want new versions of hstack installed automatically. If they do, add `"autoUpdate": true` to hstack's entry under `extraKnownMarketplaces` in `~/.claude/settings.json`, keeping everything else in the file as it is:
+
+```json
+"extraKnownMarketplaces": {
+  "hstack": {
+    "source": { "source": "github", "repo": "Henry-Shan/hstack" },
+    "autoUpdate": true
+  }
+}
+```
+
+The same switch is in `/plugin` → Marketplaces → hstack. With it on, a session checks a few minutes after its first message and installs a newer version; it takes effect on the next start, or at once with `/reload-plugins`. Without it, `claude plugin update hstack@hstack` does the same by hand.
+
+## 4. Confirm it works, in the project they care about
 
 ```bash
 hstack list
@@ -30,7 +45,7 @@ This prints every check hstack derived for the repository and where each came fr
 - If it lists nothing but `syntax`, the project has no `lint`, `typecheck` or `test` it can find. Say so, and offer to add checks to `.hstack.json`.
 - Lines starting `–` are checks that exist but cannot run here, with the reason (usually dependencies not installed).
 
-## 4. Record what is already failing (recommended)
+## 5. Record what is already failing (recommended)
 
 ```bash
 hstack check --all
@@ -38,7 +53,7 @@ hstack check --all
 
 This runs every check once. It may take a while and may report failures; that is the point. hstack remembers them, so the first turn is not held responsible for what was already red. Report the result; do not start fixing what it finds unless asked.
 
-## 5. Tell them what happens now
+## 6. Tell them what happens now
 
 From the next turn on, when Claude leaves edits behind, the checks for those files run by themselves and a new failure is sent back to be fixed. `/hstack` opens the pane; `/hstack pause` switches the gate off for this checkout.
 

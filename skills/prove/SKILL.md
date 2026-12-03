@@ -15,11 +15,11 @@ A passing browser assertion does not show that a feature works. The screen can d
 
 ## When
 
-After changing code a user can reach — a screen, a form, an endpoint a screen calls — and after `hstack check` passes its checks: run the journey that covers the change. This is your step, part of finishing the task; nobody else knows which journey covers what you just did. `hstack check` tells you when it is owed, and the gate asks once if you skip it.
+After a medium or hard task that changed what a user can do or see — a screen, a form, an endpoint a screen calls — and after `hstack check` passes: run the journey that covers the change. It is your judgement whether the change was big enough to be worth a browser; a renamed variable is not, a new form is. Nobody else knows which journey covers what you just did. Either way, say in your report whether a browser checked it. Where the project sets `"proof": "required"`, it is not a judgement: `hstack check` says when a journey is owed.
 
 1. Find the journey that covers what you changed (search the Playwright test directory for the screen or route).
 2. Run it: `hstack prove <journey file>` — exactly that, with nothing appended. It runs the file in the suite it belongs to, one worker, and prints each step; it needs no permission.
-3. If none covers it, write one — below — and run that.
+3. If none covers it, write one — below — and run that. It is an ordinary Playwright test in the project's own test directory: it stays, and runs with the rest of the suite from then on.
 4. If it fails, the failure is yours until shown otherwise: read the failing step and the screenshot, fix the code, run it again.
 5. Run `hstack check` once more: it exits 0 when the checks pass and a journey has passed since your last edit.
 

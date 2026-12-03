@@ -290,15 +290,15 @@ test("Claude's own verify did not spend an attempt, and works while the gate is 
   assert.equal(hstack(root, ['gate'], hook(root)).out, '');
 });
 
-test("Claude's own verify says when proof in a browser is still owed, and when it is not", () => {
+test('where a browser run is required, the check says when it is still owed, and when it is not', () => {
   const root = repo({
     'package.json': { name: 'app', scripts: { lint: 'node -e "process.exit(0)"' } },
     'playwright.config.ts': '', 'node_modules/.bin/playwright': '', '.gitignore': 'node_modules/\n',
-    'src/button.js': '1\n',
+    'src/button.js': '1\n', '.hstack.json': { proof: 'required' },
   });
   hstack(root, ['snapshot'], hook(root));
   write(root, { 'src/button.js': '2\n' });
-  const owed = hstack(root, ['verify'], undefined, 's1');
+  const owed = hstack(root, ['check'], undefined, 's1');
   assert.equal(owed.code, 1, 'not done yet');
   assert.match(owed.out, /✓ 1 check passed/);
   assert.match(owed.out, /the checks pass, but this turn changed the app and nothing has shown it working in a browser/);
@@ -332,7 +332,7 @@ const ask = (root, command, tool = 'Bash') => hstack(root, ['allow'], { tool_nam
 
 test("hstack approves its own workflow commands, so the workflow does not stop to ask", () => {
   const { root } = gated();
-  for (const command of ['hstack check', 'hstack check --all', 'hstack check --only lint,typecheck', 'hstack verify', 'hstack verify --all', 'hstack prove e2e/a.spec.ts', 'hstack status', 'hstack map build']) {
+  for (const command of ['hstack check', 'hstack check --all', 'hstack check --only lint,typecheck', 'hstack verify', 'hstack verify --all', 'hstack prove e2e/a.spec.ts', 'hstack status']) {
     const answer = JSON.parse(ask(root, command));
     assert.deepEqual([answer.hookSpecificOutput.hookEventName, answer.hookSpecificOutput.permissionDecision], ['PreToolUse', 'allow'], command);
   }
@@ -403,11 +403,15 @@ test('prove reports the step that failed, and exits 1', () => {
   assert.equal(r.out.trimEnd().split('\n').at(-1), '✗ 1 of 1 journey failed');
 });
 
-test('prove is what satisfies the gate: verify, prove, verify again', () => {
+test('the agent may verify in a browser: check, prove, check again', () => {
   const root = withPlaywright();
   hstack(root, ['snapshot'], hook(root));
   write(root, { 'src/button.js': '2\n' });
-  assert.match(hstack(root, ['verify'], undefined, 's1').out, /nothing has shown it working in a browser/);
+  // By default the browser is the agent's call: the check passes, and says
+  // that nothing has looked, so the call is made knowing it.
+  const first = hstack(root, ['check'], undefined, 's1');
+  assert.equal(first.code, 0);
+  assert.match(first.out, /browser: not run this turn\. That is yours to judge: for a medium or hard change, run the journey that covers it — `hstack prove <journey file>`; for a small one, say in your report that it was not checked in a browser\./);
   assert.equal(hstack(root, ['prove', 'e2e/button.spec.ts']).code, 0);
   const done = hstack(root, ['verify'], undefined, 's1');
   assert.equal(done.code, 0);

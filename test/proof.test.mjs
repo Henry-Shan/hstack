@@ -3,13 +3,14 @@ import { mkdirSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
-import { gate, status, turnStart } from '../lib/engine.mjs';
+import { gate, proofMode, status, turnStart } from '../lib/engine.mjs';
 import { repo, write } from './helpers.mjs';
 
 // A project with a web app that has Playwright, and a tool beside it that does
 // not. Lint always passes: these tests are about the question the checks
-// cannot answer.
-function app(config = {}) {
+// cannot answer. Most of them are about a project that has said a browser run
+// is required; by default it is the agent's call, tested at the end.
+function app(config = { proof: 'required' }) {
   const root = repo({
     'package.json': { name: 'mono', private: true, workspaces: ['apps/*'] },
     'apps/web/package.json': { name: 'web', scripts: { lint: 'node -e "process.exit(0)"' } },
@@ -44,7 +45,7 @@ function journeyRan(root, { failed = false, at = new Date(Date.now() + 2000) } =
   utimesSync(file, new Date(at.getTime() + 1000), new Date(at.getTime() + 1000));
 }
 
-test('app code changed and no journey ran: Claude is asked to prove it', async () => {
+test('where it is required: app code changed and no journey ran, and Claude is asked to prove it', async () => {
   const root = app();
   prompt(root);
   write(root, { 'apps/web/src/button.tsx': 'export const Button = () => "save";\n' });
@@ -150,4 +151,42 @@ test('failing checks come first: proof is not asked for code that does not pass 
   write(root, { 'src/a.js': 'BAD\n' });
   const r = await gate({ cwd: root, session: 's1' });
   assert.deepEqual([r.action, r.why, r.failed], ['block', undefined, ['lint']]);
+});
+
+test("by default a browser run is the agent's call: the gate asks for none", async () => {
+  const root = app({});
+  prompt(root);
+  write(root, { 'apps/web/src/button.tsx': 'export const Button = () => "save";\n' });
+  const r = await stop(root);
+  // The turn may end. What the gate saw is still on the record, for the pane
+  // and for the agent's own report.
+  assert.deepEqual([r.action, r.proof.state, r.proof.where], ['pass', 'none', 'apps/web']);
+});
+
+test('by default, evidence gone stale is said, not sent back', async () => {
+  const root = app({});
+  prompt(root);
+  write(root, { 'apps/web/src/button.tsx': 'export const Button = () => "save";\n' });
+  journeyRan(root, { at: new Date(Date.now() - 60_000 + 2000) });
+  const file = join(root, 'apps/web/src/button.tsx');
+  utimesSync(file, new Date(Date.now() + 10_000), new Date(Date.now() + 10_000));
+  const r = await stop(root);
+  assert.equal(r.action, 'pass');
+});
+
+test('a journey the agent chose to run, and that failed, is sent back whatever the setting', async () => {
+  for (const config of [{}, { proof: 'required' }]) {
+    const root = app(config);
+    prompt(root);
+    write(root, { 'apps/web/src/button.tsx': 'export const Button = () => "save";\n' });
+    journeyRan(root, { failed: true });
+    const r = await stop(root);
+    assert.deepEqual([r.action, r.why, r.proof.state], ['block', 'proof', 'failed'], JSON.stringify(config));
+    assert.match(r.reason, /the journey that ran in the browser is failing/);
+  }
+});
+
+test('the setting is read as one of three, and anything else is the default', () => {
+  assert.deepEqual([undefined, {}, { proof: true }, { proof: 'optional' }, { proof: 'sometimes' }].map(proofMode), ['optional', 'optional', 'optional', 'optional', 'optional']);
+  assert.deepEqual([{ proof: 'required' }, { proof: false }, { proof: 'off' }].map(proofMode), ['required', 'off', 'off']);
 });

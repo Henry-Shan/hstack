@@ -24,7 +24,6 @@ const PROJECT = {
   instructions: [{ label: '~/.claude/CLAUDE.md', path: '/Users/someone/.claude/CLAUDE.md' }, { label: 'CLAUDE.md', path: '/repo/CLAUDE.md' }],
   checks: ['lint', 'typecheck', 'test:web'],
   journeys: [{ name: 'e2e:web', cwd: 'apps/web' }],
-  map: { installed: true, exists: true, commitsSince: 6 },
   paused: false,
 }
 
@@ -208,24 +207,24 @@ const texts = async (ui: Drawing) => (await ui.findAll({ type: 'Text' })).map(t 
 const observers = async (ui: Drawing) => (await texts(ui)).filter(t => /^(ui|api|data) [✓✗–·]/.test(t)).map(t => t.trim()).join(' ')
 /** The stage the card is about, or undefined when there is no card. */
 const carded = async (ui: Drawing) => (await texts(ui)).find(t => ABOUT.includes(t))
-const ABOUT = ['the instructions Claude is working under', 'the code graph, when Claude consults it', 'lint, types and tests on what this turn changed', 'the change, driven in a real browser']
-const [CONTEXT, , CHECKS, VERIFY] = ABOUT
+const ABOUT = ['the instructions Claude is working under', 'lint, types and tests on what this turn changed', 'the change, driven in a real browser']
+const [CONTEXT, CHECKS, VERIFY] = ABOUT
 
-test('four stages, one line each, all grey but the context, and no card before anything has happened', async ($, on) => {
+test('three stages, one line each, all grey but the context, and no card before anything has happened', async ($, on) => {
   const seen = host(on, () => PASSING)
   await begin($, seen)
 
   for (const surface of SURFACES) {
     const ui = await $.ui.mount({ ...PANE, surface })
     expect(await row(ui, 'context')).toBe('● Context 2 instruction files')
-    expect(await row(ui, 'map')).toBe('○ Map not consulted · graph is 6 commits old')
     expect(await row(ui, 'checks')).toBe('○ Checks not run yet · 3 checks')
-    expect(await row(ui, 'verify')).toBe('○ Verify no browser run yet')
+    // A browser run is Claude's call here, and the row says so.
+    expect(await row(ui, 'verify')).toBe('○ Verify not run · optional')
     expect(await observers(ui)).toBe('ui · api · data ·')
     // Nothing has happened, so there is nothing to read: four rows and no card.
     expect(await carded(ui)).toBeUndefined()
     // The names from before this layout are gone.
-    for (const id of ['briefing', 'preflight', 'clicker', 'proof']) expect(await ui.find({ key: `stage-${id}` })).toBeUndefined()
+    for (const id of ['briefing', 'preflight', 'clicker', 'proof', 'map']) expect(await ui.find({ key: `stage-${id}` })).toBeUndefined()
     await ui.unmount()
   }
 })
@@ -287,7 +286,7 @@ test('a pick holds through an edit and a run that passes; a new turn or a failur
   expect(await carded(ui)).toBe(CHECKS)
 
   // And a failure is never left behind a pick.
-  await ui.press({ key: 'stage-map' })
+  await ui.press({ key: 'stage-verify' })
   stream = FAILING
   await $.tool.call(EDIT)
   await $.classic.Stop(STOP)
@@ -360,7 +359,7 @@ test('results stay lit across prompts and commands, and go grey when Claude edit
   await ui.unmount()
 })
 
-test('context lists instruction files as they load; map lights when Claude consults the graph', async ($, on) => {
+test('context lists instruction files as they load', async ($, on) => {
   const seen = host(on, () => PASSING, { ...PROJECT, instructions: [] })
   await begin($, seen)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
@@ -381,21 +380,6 @@ test('context lists instruction files as they load; map lights when Claude consu
   await seen.settle()
   expect(await row(ui, 'context')).toBe('● Context 3 instruction files')
 
-  await $.tool.call({ tool: 'Bash', command: 'ls && git status' })
-  await seen.settle()
-  expect(await row(ui, 'map')).toBe('○ Map not consulted · graph is 6 commits old')
-
-  await $.tool.call({ tool: 'Bash', command: 'cd /repo && graphify explain "ApiClient" | head -40' })
-  await seen.settle()
-  expect(await row(ui, 'map')).toBe('● Map asked: graphify explain "ApiClient"')
-
-  // The map is consulted per piece of work: the next turn starts it grey.
-  await $.turn.start({ text: 'another', turnId: 't3' })
-  await seen.settle()
-  expect(await row(ui, 'map')).toBe('○ Map not consulted · graph is 6 commits old')
-  await $.tool.call({ tool: 'Read', file_path: '/repo/graphify-out/GRAPH_REPORT.md' })
-  await seen.settle()
-  expect(await row(ui, 'map')).toBe('● Map asked: read GRAPH_REPORT.md')
   await ui.unmount()
 })
 
@@ -446,7 +430,7 @@ test('verify lights for a browser run: the journeys, one journey’s steps in pl
     expect((await ui.find({ key: 'screen-a' }))?.text).toBe('view the screens ↗')
 
     // Another stage in the card: the journey is gone, the row is not.
-    await ui.press({ key: 'stage-map' })
+    await ui.press({ key: 'stage-context' })
     expect(await texts(ui)).not.toContain('go to /inventory')
     expect(await row(ui, 'verify')).toBe('● Verify 1 of 2 journeys failed')
     await $.turn.start({ text: 'next', turnId: `next-${surface}` })
@@ -570,34 +554,59 @@ test('verify says when the gate asked for a browser run and none has happened', 
   await ui.unmount()
 })
 
-test('Claude is told about the stages this project actually has', async ($, on) => {
+test('Claude is told the workflow: the checks always, the browser when the task was big enough', async ($, on) => {
   const seen = host(on, () => PASSING)
   await begin($, seen)
   const composed = await $.prompt.compose({ model: 'm', promptModel: 'm', surfaces: ['terminal'], tools: [], outputStyle: null, traits: [] })
   expect(composed.sections.map(s => s.id)).toEqual(['intro', 'hstack:stages'])
   const text = composed.sections[1]?.text ?? ''
   // A workflow, in order, that Claude runs itself to close a task.
-  expect(text).toMatch(/^hstack is installed\. A pane shows the person four stages — context, map, checks, verify —/)
+  expect(text).toMatch(/^hstack is installed\. A pane shows the person three stages — context, checks, verify —/)
   expect(text).toMatch(/Finish every task that changes code with this workflow, in order, before you report the task done\. Do it without being asked; the person should never have to run any of it\./)
-  // Each step is named as the pane names it, and has one command.
+  // The checks are for every change, and have one command.
   expect(text).toMatch(/\n1\. Checks — run `hstack check`\. It runs this project's checks \(lint, typecheck, test:web\) on what you changed this turn\./)
-  expect(text).toMatch(/\n2\. Verify — if you changed app code, drive it in a browser: run the journey that covers the change with `hstack prove <journey file>` \(the journeys live under apps\/web\)\./)
+  // The browser is Claude's call, with the rule of thumb for making it, and
+  // a journey written for it stays in the project as a test.
+  expect(text).toMatch(/\n2\. Verify, when the task was medium or hard — if it changed what a user of the app can do or see, drive it in a browser: run the journey that covers the change with `hstack prove <journey file>` \(the journeys live under apps\/web\)\./)
+  expect(text).toMatch(/If none covers it, write one with the prove skill; it stays in the project as an end-to-end test\./)
+  expect(text).toMatch(/For a small change, skip this step\./)
+  // What is asked in return for the freedom: the report says which it was.
+  expect(text).toMatch(/\n3\. Report what you changed and what each step showed, and say plainly whether a browser checked it or not\./)
+  expect(text).toMatch(/a gate runs the checks if you did not, and sends you back for a check that fails or a journey that ran and failed\./)
   // Alone, too: a live run wrote `ls e2e/ && hstack prove … | tail`, which is
   // not the command hstack approves, and the workflow stopped to ask.
   expect(text).toMatch(/Run each command exactly as written and alone: nothing before it, nothing appended, no `&&`, pipe or redirect\./)
   expect(text).toMatch(/Find a journey file with your file tools first, not inside the same command\./)
-  expect(text).toMatch(/\n3\. Report what you changed and what each step showed\./)
-  expect(text).toMatch(/ask the code graph instead of reading many files.*It is 6 commits old/)
-  expect(text).not.toMatch(/pre-flight|clicker|briefing/i)
+  expect(text).not.toMatch(/pre-flight|clicker|briefing|graph|\bmap\b/i)
+})
+
+test('a project that requires a browser run, or has none, is told so', async ($, on) => {
+  const seen = host(on, () => PASSING, { ...PROJECT, proof: 'required' })
+  await begin($, seen)
+  const required = (await $.prompt.compose({ model: 'm', promptModel: 'm', surfaces: ['terminal'], tools: [], outputStyle: null, traits: [] })).sections[1]?.text ?? ''
+  expect(required).toMatch(/\n2\. Verify — if you changed app code, drive it in a browser: run the journey that covers the change/)
+  expect(required).toMatch(/`hstack check` tells you when this step is owed\./)
+  expect(required).not.toMatch(/medium or hard|skip this step/)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await row(ui, 'verify')).toBe('○ Verify no browser run yet')
+  await ui.unmount()
+
+  // Switched off, the browser is not mentioned at all: two steps.
+  seen.answers.project = JSON.stringify({ ...PROJECT, proof: 'off' })
+  await $.turn.start({ text: 'next', turnId: 't2' })
+  await seen.settle()
+  const off = (await $.prompt.compose({ model: 'm', promptModel: 'm', surfaces: ['terminal'], tools: [], outputStyle: null, traits: [] })).sections[1]?.text ?? ''
+  expect(off).toMatch(/\n1\. Checks — /)
+  expect(off).toMatch(/\n2\. Report what you changed and what each step showed\./)
+  expect(off).not.toMatch(/hstack prove|browser/)
 })
 
 test('a project with nothing for hstack to do is told nothing', async ($, on) => {
-  const seen = host(on, () => PASSING, { instructions: [], checks: [], journeys: [], map: { installed: false, exists: false }, paused: false })
+  const seen = host(on, () => PASSING, { instructions: [], checks: [], journeys: [], paused: false })
   await begin($, seen)
   const composed = await $.prompt.compose({ model: 'm', promptModel: 'm', surfaces: ['terminal'], tools: [], outputStyle: null, traits: [] })
   expect(composed.sections.map(s => s.id)).toEqual(['intro'])
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await row(ui, 'map')).toBe('○ Map not consulted · graphify is not installed')
   expect(await row(ui, 'verify')).toBe('○ Verify no Playwright here')
   // No browser suite, so no observers to wait on.
   expect(await observers(ui)).toBe('')
@@ -609,7 +618,7 @@ test('an answer about the project with pieces missing costs a detail, not the pa
   const seen = host(on, () => PASSING, { paused: false })
   await begin($, seen)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  for (const id of ['context', 'map', 'checks', 'verify']) {
+  for (const id of ['context', 'checks', 'verify']) {
     expect((await row(ui, id)).length > 0).toBe(true)
     // And each can be put in the card with nothing known about it.
     await ui.press({ key: `stage-${id}` })
@@ -630,7 +639,7 @@ test('there is nothing for the person to run: the pane has no run buttons', asyn
     for (const key of ['run', 'all', 'journeys', 'pause']) expect(await ui.find({ key })).toBeUndefined()
     // Pressing every stage starts nothing either.
     const before = seen.spawned.length
-    for (const id of ['context', 'map', 'checks', 'verify']) await ui.press({ key: `stage-${id}` })
+    for (const id of ['context', 'checks', 'verify']) await ui.press({ key: `stage-${id}` })
     await seen.settle()
     expect(seen.spawned.length).toBe(before)
     await ui.unmount()
@@ -960,5 +969,43 @@ test('what was typed and not saved is still there when the file is opened again'
   await ui.press({ key: 'files' })
   await ui.press({ key: 'file-0' })
   expect(await ui.find({ key: 'editor' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a browser run that was the agent to skip is not drawn as one that was asked for', async ($, on) => {
+  // The checks pass; the app changed and no journey ran; and here that is
+  // Claude's call. The gate let the turn end, so nothing is owed.
+  const skipped = ndjson(
+    { ...PLAN, unavailable: [], notes: [], checks: PLAN.checks.slice(0, 1) },
+    { t: 'end', name: 'lint', state: 'passed', ms: 900, tail: [] },
+    { t: 'done', action: 'pass', ok: true, failed: [], known: [], ms: 900, proof: { state: 'none', where: 'apps/web' } },
+  )
+  const seen = host(on, () => skipped)
+  await begin($, seen)
+  await $.classic.Stop(STOP)
+  await seen.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await row(ui, 'checks')).toBe('● Checks 1 check passed')
+  expect(await row(ui, 'verify')).toBe('○ Verify not run · optional')
+  expect(await texts(ui)).toContain('checked')
+  expect(await texts(ui)).not.toContain('not verified yet')
+  // The card is about what ran, not about what was skipped.
+  expect(await carded(ui)).toBe(CHECKS)
+  await ui.unmount()
+})
+
+test('where a browser run is required, a check that found none says it is owed', async ($, on) => {
+  const owed = ndjson(
+    { ...PLAN, unavailable: [], notes: [], checks: PLAN.checks.slice(0, 1) },
+    { t: 'end', name: 'lint', state: 'passed', ms: 900, tail: [] },
+    { t: 'done', action: 'pass', ok: true, failed: [], known: [], ms: 900, proof: { state: 'none', where: 'apps/web' } },
+  )
+  const seen = host(on, () => owed, { ...PROJECT, proof: 'required' })
+  await begin($, seen)
+  await $.classic.Stop(STOP)
+  await seen.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await row(ui, 'verify')).toBe('● Verify asked for a browser run')
+  expect(await texts(ui)).toContain('not verified yet')
   await ui.unmount()
 })
