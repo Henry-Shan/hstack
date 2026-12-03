@@ -153,7 +153,16 @@ against the last reading of it, which is too low when several tools have
 just answered at once. And it never cuts through one message's several
 calls: the original's model makes one call a turn, Claude makes several,
 and a run that kept three results of four had the engine make up the
-fourth as a tool error.
+fourth as a tool error. Three more came from running the final turn until
+a model used it. Given only the notice, Claude spent its one request asking
+for the list of turns, so the notice now carries that list. A check made
+after a tool call was restoring the final turn on a reading of the window
+taken before the tools answered, and two were granted; now only what is
+known to bring the context back under restores it — an edit standing in,
+or the engine's summary. And that same check, a moment after Claude's edit
+had replaced the transcript, told it that it was at 130k of 95k and must
+compact at once, on the reading from before; the window is now read afresh
+after every tool call.
 
 **The budget is where the engine would compact by itself.** The original
 counts down to the point its session ends. The point that is real in
@@ -164,7 +173,7 @@ while the engine compacted at a hundred thousand, and the readout said
 
 ## Verified, and how
 
-- 161 engine tests (one of them the viewer's page in a real browser), 80
+- 161 engine tests (one of them the viewer's page in a real browser), 82
   pane tests — 12 of them the port against the original — and 9 fixture
   tests in a real browser: all of hstack's own checks, run with
   `hstack check --all`
@@ -323,6 +332,20 @@ while the engine compacted at a hundred thousand, and the readout said
   summary — fifteen seconds, 126k to 58k — and the card read "it was given
   one last request to put its context in order before the engine
   summarizes"
+- a final turn that Claude used, live, with work still to do after it: the
+  four commands filled the window, the notice came with its fourteen turns
+  listed, and Claude's one request was `hstack ctx collapse 1-14` with a
+  note of what each file had said. The engine asked to compact again and
+  was given that edit — 130k to 65k, no summary written — and Claude went
+  on to run the three remaining commands and answer. What it was told
+  after each was `[context: ~65251/94952 tokens]`, with no nudge
+- the conversation changing on screen, live: the card opened by one click
+  and not touched again. Mid-turn, while Claude's next command was still
+  running, the row read `conversation ~331 ✎ Claude 10:46, ~6.4k → ~192`,
+  the card "Claude edited it at 10:46 … It becomes the conversation when
+  this turn ends" with turns 1 and 2 marked `✎`, and the edit had been
+  announced; after the turn, "It is the conversation now"; after a second
+  edit a turn later, `✎ Claude 10:47, ~495 → ~502` and "(1 note)"
 - two collapses in one command, live: `hstack ctx collapse 9-10 <<'NOTE' …
   NOTE` and `hstack ctx collapse 1-2 <<'NOTE' … NOTE` on consecutive lines of
   one Bash call ran with no permission prompt — none was raised in any of
@@ -348,11 +371,10 @@ while the engine compacted at a hundred thousand, and the readout said
 - the original's `stop` as the original means it — the session ended and
   the work graded. It has no counterpart here; what happens in its place,
   the engine's summary, is what was run
-- a final turn in which Claude edits its context and so gets back under:
-  the path is tested, and in the live run Claude spent the request on
-  answering instead
-- whether a model condenses when told its turns are gone, beyond one run:
-  it did, once
+- how often a model uses a final turn or a roll-back to condense: each was
+  seen to, in one or two runs with one model; when the question could be
+  answered from what was already read, it answered instead
+- the announcement of an edit on surfaces other than the terminal
 - the viewer's screens while a journey is still running: they arrive when it
   ends, since the film is handed over as an attachment
 - a save refused because the file changed underneath, or because it would

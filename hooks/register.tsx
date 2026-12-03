@@ -928,11 +928,17 @@ async function watch($: Engine, test: string, step?: number): Promise<void> {
  * nobody should have to press a key to find out why a row is red.
  */
 async function follows($: Engine): Promise<void> {
+  const isWatched = (await read($, context)).isOn
   await update($, stages, s => {
     if (s.selected === undefined && s.test === undefined) return s
     // Someone typing in the editor keeps the card, whatever else happens: the
     // rows above still turn red, and their text is not taken from under them.
     if (s.isEditing === true) return s
+    // And someone watching the conversation, with live context on, keeps it
+    // through the start of a turn: the turn is when it changes. The card
+    // used to close at every prompt, so that the one thing it was opened to
+    // watch happened with it shut.
+    if (isWatched && s.selected === 'context') return s
     const { selected: _selected, test: _test, ...rest } = s
     return rest
   })
@@ -1127,6 +1133,16 @@ export const register: Register = on => {
         typeof call.command === 'string'
           ? /(?:^|[\s;&|(])hstack\s+ctx\s+(?:collapse|drop|note)\b/.test(call.command) ? `${call.command} # ${path}` : call.command
           : typeof call.file_path === 'string' ? `${e.tool} ${call.file_path}` : e.tool
+      // The window is read afresh: a tool call means a response has come
+      // back since the last reading, and when the transcript was replaced in
+      // between — an edit standing in, a roll-back, a summary — the last
+      // reading is of a conversation that is gone. A live run told Claude it
+      // was at 130k of 95k, and to compact at once, a moment after its own
+      // edit had taken it to 65k.
+      // (With its parts, until the engine has said where it compacts by
+      // itself: before a session's first response it does not, and the
+      // budget would be the whole window for all of the first turn.)
+      await meter($, (await read($, usage))?.threshold === undefined)
       const { policy, size } = await sizing($)
       const said = await after($, { command, returnCode: ran.isError === true ? 1 : 0 }, policy, size)
       if (said.length === 0 || ran.isError === true) return ran
@@ -1329,7 +1345,13 @@ export const register: Register = on => {
 
     // ── context
     const contextTone: Tone = files.length > 0 ? 'on' : 'off'
-    const contextLine = files.length > 0 ? count(files.length, 'CLAUDE.md layer') : 'no CLAUDE.md here'
+    // With live context on, the row that is always on screen says so, and
+    // says when the conversation was last edited and by whom: the context is
+    // something that changes while one watches, and that should not need a
+    // card to be open to be seen.
+    const watched = await read($, context)
+    const stamp = watched.last !== undefined && (watched.last.state === 'accepted' || watched.last.state === 'applied') ? ` ✎ ${watched.last.by === 'you' ? 'you' : 'Claude'} ${new Date(watched.last.at).toTimeString().slice(0, 5)}, ~${short(watched.last.before)} → ~${short(watched.last.after)}` : ''
+    const contextLine = `${files.length > 0 ? count(files.length, 'CLAUDE.md layer') : 'no CLAUDE.md here'}${watched.isOn ? ` · conversation ~${short(watched.tokens ?? 0)}${stamp}` : ''}`
 
     // ── checks
     // Grey, but not blank: a stage that is no longer about the code as it

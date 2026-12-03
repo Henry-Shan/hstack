@@ -38,7 +38,7 @@ import { renderedText, strip } from './clm/context_string'
 import { resolveAllowEditGrowth } from './clm/edit_gate'
 import { ContextEnv } from './clm/env'
 import { approxTokens, countTokens } from './clm/tokens'
-import { carry, digest, isNote, pinOf, project, show, unescape } from './context'
+import { carry, digest, isNote, pinOf, project, short, show, unescape } from './context'
 import type { Item, Pending, Row, Shown } from './context'
 
 type Engine = EngineInterface
@@ -108,6 +108,8 @@ function harness(state: HstackContext, policy: Policy, size: Size, protect: numb
     'edit your context now — replace what is stale with notes that keep what you need — because once it is summarized, what is kept is not yours to choose.'
   budget.restore(state.budget)
   const path = state.path ?? ''
+  // How, for a model that has one request to do it in.
+  if (path !== '') budget.finalWords += ` (\`hstack ctx collapse <turns>\` with your note on stdin, for the turns you no longer need; or edit ${path}.)`
   const env = new ContextEnv({ budget, ctxDir: dirOf(path), ctxFile: path, protect, allowEditGrowth: resolveAllowEditGrowth(policy.gate ?? null, null), contextBudgetTokens: budgetTokens })
   env.overConsequence = 'or Claude Code will summarize the whole conversation itself.]'.slice(0, -1)
   env.restore(state.env)
@@ -224,7 +226,19 @@ async function taken($: Engine, by: 'claude' | 'you', command: string, returnCod
   }
   // The file as it now stands, in the form it is always written in.
   await write($, policy, size.tokens !== undefined ? { ...size, tokens: Math.max(0, size.tokens - before + after) } : size)
+  // Said on screen as it happens, whatever the pane is showing: the context
+  // changing is the thing to see.
+  tell($, `${by === 'you' ? 'You' : 'Claude'} edited the context: ~${short(before)} → ~${short(after)} tokens`)
   return { note, state: 'accepted', before, after, also }
+}
+
+/** A line on screen for the person, where the surface has somewhere to put one. */
+function tell($: Engine, text: string): void {
+  try {
+    $.ui.toast(text)
+  } catch {
+    /* nowhere to say it: the card still does */
+  }
 }
 
 const inTurn = <T>(work: () => Promise<T>): Promise<T> => {
@@ -264,14 +278,15 @@ export async function after($: Engine, call: { command: string; returnCode: numb
       // session. Nothing ends here: the model is urged, as it is just below.
       const nudge = decision.action === 'final_turn' || decision.action === 'stop' ? budget.persistentNudgeMessage(whole, 1) : typeof decision.messages[0]?.content === 'string' ? (decision.messages[0].content as string) : null
       if (nudge !== null) said.push(nudge)
-      // The final turn and the retries are the limit's to spend, not this
-      // check's: what it leaves behind is the tiers it has spoken of. Back
-      // under the limit, the final turn is there to be granted again, as in
-      // the original.
+      // The final turn and the retries are the limit's to spend and to
+      // restore, not this check's: what it leaves behind is the tiers it has
+      // spoken of. Its reading of the window is the last request's — too low
+      // by whatever the tools have just answered — and a live run in which it
+      // was allowed to restore the final turn granted two of them.
       const kept = budget.state()
       await update($, context, s => ({
         ...s,
-        budget: { ...kept, isFinalized: whole > budget.strictTarget ? s.budget?.isFinalized === true : false, nRetryOnLimit: s.budget?.nRetryOnLimit ?? 0, nTurnsRolledBack: s.budget?.nTurnsRolledBack ?? 0, consecRollbacks: kept.consecRollbacks },
+        budget: { ...kept, isFinalized: s.budget?.isFinalized === true, nRetryOnLimit: s.budget?.nRetryOnLimit ?? 0, nTurnsRolledBack: s.budget?.nTurnsRolledBack ?? 0, consecRollbacks: kept.consecRollbacks },
       }))
     } else if (came !== null) said.push(came.also.length > 0 ? `${came.note}\n[hstack: ${came.also.join('; ')}.]` : came.note)
     return said
@@ -362,9 +377,12 @@ export async function answer($: Engine, e: SessionCompactInput, next: (e: Sessio
       const answered = await atLimit($, state, held, rows, items ?? project(undefined, rows) ?? [], policy, size)
       if (answered !== null) return answered
     }
-    // Otherwise the engine's compaction goes ahead as it would.
+    // Otherwise the engine's compaction goes ahead as it would — and the
+    // conversation it leaves is under the limit, where the final turn is
+    // there to be granted again.
     const done = await next(e)
     shown = undefined
+    if (done.messages !== undefined) await update($, context, s => (s.budget !== undefined && s.budget.isFinalized ? { ...s, budget: { ...s.budget, isFinalized: false } } : s))
     return done
   }
   const tokens = sizeOf(items, rows)
@@ -373,7 +391,15 @@ export async function answer($: Engine, e: SessionCompactInput, next: (e: Sessio
     return own ?? { role: 'row' in item ? ('user' as const) : item.role, text: 'row' in item ? '' : item.text, toolUses: [] }
   })
   shown = undefined
-  await update($, context, s => ({ ...s, pending: undefined, applied: s.applied + 1, ...(s.last !== undefined ? { last: { ...s.last, state: 'applied' as const, via: mine ? ('turn' as const) : ('window' as const) } } : {}) }))
+  await update($, context, s => ({
+    ...s,
+    pending: undefined,
+    applied: s.applied + 1,
+    ...(s.last !== undefined ? { last: { ...s.last, state: 'applied' as const, via: mine ? ('turn' as const) : ('window' as const) } } : {}),
+    // Back under the limit by its own edit: the final turn is there to be granted again.
+    ...(s.budget !== undefined ? { budget: { ...s.budget, isFinalized: false } } : {}),
+  }))
+  if (!mine) tell($, "The window is full: Claude's own edit of its context stands in for the engine's summary")
   return { messages, tokensBefore: before, tokensAfter: tokens }
 }
 
@@ -414,10 +440,23 @@ async function atLimit($: Engine, state: HstackContext, held: readonly SessionMe
     // added: the engine sends one more request, and at the next it is asked
     // again — where an edit made in between stands in, and otherwise it
     // summarizes. Tried, to be sure the engine does not simply ask again at once.
-    const notice = typeof decision.messages[0]?.content === 'string' ? (decision.messages[0].content as string) : budget.finalMessage(whole)
+    const said = typeof decision.messages[0]?.content === 'string' ? (decision.messages[0].content as string) : budget.finalMessage(whole)
+    // One request is all there is to act in, and naming turns takes knowing
+    // their numbers: the notice carries the list that `hstack ctx list`
+    // would print. Found live — given only the notice, Claude spent the
+    // request asking for the list.
+    const editable = doc.messages.slice(doc.protect)
+    const wide = String(editable.length).length
+    const lines = editable.map((m, k) => {
+      const first = (unescape(strip(renderedText(m))).split('\n').find(line => line.trim() !== '') ?? '').trim()
+      return `${String(k + 1).padStart(wide)}  ${(m.role ?? 'user').padEnd(9)} ~${String(approxTokens([m])).padStart(6)} tokens  ${first.length > 80 ? `${first.slice(0, 79)}…` : first}`
+    })
+    const SHOWN = 40
+    const notice = `${said}\nYour turns now${lines.length > SHOWN ? ` (the last ${SHOWN} of ${lines.length})` : ''}:\n${lines.slice(-SHOWN).join('\n')}`
     shown = undefined
     const at = await $.clock.now()
     await update($, context, s => ({ ...s, budget: budget.state(), limit: { at, dropped: 0, retry: budget.nRetryOnLimit, of: policy.retryOnLimit ?? 0, isFinal: true as const } }))
+    tell($, 'The window is full: Claude has one last request to put its context in order before the engine summarizes')
     return { messages: [...held, { role: 'user' as const, text: `[context note]\n${notice}`, toolUses: [] }], tokensBefore: local, tokensAfter: local }
   }
   if (decision.action !== 'rollback') return null
@@ -506,6 +545,7 @@ async function atLimit($: Engine, state: HstackContext, held: readonly SessionMe
     pending: undefined,
     ...(hadEdit ? { applied: s.applied + 1, ...(s.last !== undefined ? { last: { ...s.last, state: 'applied' as const, via: 'window' as const } } : {}) } : {}),
   }))
+  tell($, `The window filled with no edit of Claude's to make room: its ${dropped.length} newest ${dropped.length === 1 ? 'turn was' : 'turns were'} rolled back`)
   return { messages, tokensBefore: local, tokensAfter: countTokens(kept)[0] }
 }
 

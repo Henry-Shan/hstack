@@ -265,6 +265,13 @@ hstack                                           verified
   context stopped being a record and became something edited, and a person
   should be able to see every such place. Off, it is one quiet line at the
   end of the card saying how to ask for it.
+- **The conversation changing is seen without asking.** With live context
+  on, the Context row itself says how big the conversation is and who last
+  edited it, when, and from what size to what; each edit, and each thing
+  done at the limit, is announced once as it happens; and an open Context
+  card is not closed by a new turn, as every other card is, because the
+  turn is when what it shows changes. Before this the card closed at every
+  prompt, so the edits happened with it shut.
 - **The context window is a bar under the title.** A level, not a task
   heading for done, so it is drawn from line characters, heavy for used and
   light for free, with the percentage and the tokens where there is room.

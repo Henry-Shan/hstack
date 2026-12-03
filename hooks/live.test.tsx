@@ -29,6 +29,12 @@ function host(on: On, project: object = {}) {
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.close', () => ({ value: undefined }))
   on('ui.status', () => ({ value: undefined }))
+  // What is said on screen as it happens.
+  const toasts: string[] = []
+  on('ui.toast', (_, e) => {
+    toasts.push((e as { text: string }).text)
+    return { value: undefined }
+  })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.cwd', () => ({ value: '/repo' }))
   on('session.id', () => ({ value: 's1' }))
@@ -81,7 +87,7 @@ function host(on: On, project: object = {}) {
     return isOutside || /\brm\b/.test(input.command ?? '') ? { decision: 'ask' as const, reason: 'outside the project' } : { decision: 'allow' as const }
   })
   const clock = mock.clock(on)
-  return { transcript, disk, written, ran, compactions, usage, auto, settle: () => clock.settle(), mirror: () => disk.get(MIRROR) ?? '', status: () => disk.get(MIRROR.replace('LIVE_CTX_MAIN.txt', 'STATUS.txt')) ?? '' }
+  return { transcript, disk, written, ran, compactions, usage, auto, toasts, settle: () => clock.settle(), mirror: () => disk.get(MIRROR) ?? '', status: () => disk.get(MIRROR.replace('LIVE_CTX_MAIN.txt', 'STATUS.txt')) ?? '' }
 }
 
 const COMMAND = { command: 'hstack', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 } } as const
@@ -483,11 +489,16 @@ test("the original's final turn, where a project asks for it: one more request w
   expect(seen.compactions).toEqual([])
   expect(granted.map(m => m.handle ?? 'written')).toEqual(['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'h7', 'written'])
   // The notice opens as the original's does, and then says what is true
-  // here: nothing ends — the engine summarizes.
+  // here: nothing ends — the engine summarizes. And since one request is
+  // all there is to act in, it carries the list of turns to name.
   expect(granted.at(-1)?.text).toBe(
     '[context note]\n[SYSTEM NOTICE] You have reached your context budget (199000/200000 tokens). This is your last request before Claude Code summarizes the whole conversation itself. ' +
-      'If there is anything in it you would keep in your own words, edit your context now — replace what is stale with notes that keep what you need — because once it is summarized, what is kept is not yours to choose.',
+      'If there is anything in it you would keep in your own words, edit your context now — replace what is stale with notes that keep what you need — because once it is summarized, what is kept is not yours to choose.' +
+      ` (\`hstack ctx collapse <turns>\` with your note on stdin, for the turns you no longer need; or edit ${MIRROR}.)` +
+      '\nYour turns now:\n' +
+      ['1  assistant ~     7 tokens  Bash {"command":"cat a.txt"}', `2  tool      ~ 40001 tokens  a: ${'x'.repeat(76)}…`, '3  assistant ~     7 tokens  Bash {"command":"cat b.txt"}', `4  tool      ~ 40001 tokens  b: ${'x'.repeat(76)}…`, '5  assistant ~     7 tokens  Bash {"command":"cat c.txt"}', `6  tool      ~ 40001 tokens  c: ${'x'.repeat(76)}…`].join('\n'),
   )
+  expect(seen.toasts.at(-1)).toBe('The window is full: Claude has one last request to put its context in order before the engine summarizes')
   expect((await card($)).some(t => /^At \d\d:\d\d the window filled with no edit of Claude's to make room: it was given one last request to put its context in order before the engine summarizes\.$/.test(t))).toBe(true)
 
   // Still full at the next request: the final turn has been taken. The
@@ -495,15 +506,49 @@ test("the original's final turn, where a project asks for it: one more request w
   expect((await compact()).map(m => m.text)).toEqual(['Summary written by the engine.'])
   expect(seen.compactions).toEqual([{ trigger: 'auto', messages: 7 }])
 
-  // Back under the limit, the final turn is there to be granted again.
+  // A check after a tool call does not restore it: its reading of the window
+  // is the last request's, and may well say there is room.
   seen.usage.tokens = 100_000
   await $.turn.complete(END)
   await seen.settle()
   await $.tool.call({ tool: 'Bash', command: 'ls' })
+  // The engine's summary did: the conversation it leaves is under the limit.
+  // Full again, the final turn is granted again.
   seen.usage.tokens = 199_000
   seen.compactions.length = 0
   expect((await compact()).length).toBe(8)
   expect(seen.compactions).toEqual([])
+})
+
+test('a final turn in which Claude edits its context: at the next request its edit is what stands, and the final turn is there again', async ($, on) => {
+  const seen = host(on, { finalTurn: true })
+  full(seen)
+  await begin($, seen)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await seen.settle()
+  const compact = async () => (await $.session.compact({ trigger: 'auto', messages: seen.transcript } as never)).messages ?? []
+  expect((await compact()).length).toBe(8)
+  // (Before the request the engine then sends, the mirror is written anew.)
+  await step($)
+  // The one request: Claude collapses the three files it has read into a note.
+  seen.disk.set(MIRROR, collapse(seen.mirror(), 1, 6, 'a.txt, b.txt and c.txt are each one long run of x; nothing else in them.'))
+  const ran = await $.tool.call({ tool: 'Bash', command: "hstack ctx collapse 1-6 <<'NOTE'\nsummary\nNOTE" })
+  expect(ran.context?.some(t => t.includes('edit applied — context'))).toBe(true)
+  // The engine asks again, and what it gets is that edit — no summary of its own.
+  expect((await compact()).map(m => m.handle ?? m.text)).toEqual(['h1', '[context note]\na.txt, b.txt and c.txt are each one long run of x; nothing else in them.'])
+  expect(seen.compactions).toEqual([])
+  expect(seen.toasts.at(-1)).toBe("The window is full: Claude's own edit of its context stands in for the engine's summary")
+  // The next thing it runs is told the size the window now is — read afresh,
+  // not the reading from before its edit took hold — and is not urged to
+  // compact a context that is small.
+  await step($)
+  seen.usage.tokens = 60_000
+  const next = await $.tool.call({ tool: 'Bash', command: 'wc -l a.txt' })
+  expect(next.context?.[0]).toMatch(/^\[context: ~60000\/\d+ tokens\]$/)
+  expect(next.context?.some(t => t.includes('NUDGE') || t.includes('OVER'))).toBe(false)
+  // Under the limit again by its own doing, the final turn is its to have again.
+  seen.usage.tokens = 199_000
+  expect((await compact()).length).toBe(8)
 })
 
 test('retries first, then the final turn, then the summary: the original\'s order', async ($, on) => {
@@ -566,4 +611,67 @@ test('a roll-back never cuts through one message\'s several calls: if one result
   expect(done.map(m => m.handle ?? 'written')).toEqual(['h1', 'written', 'h2', 'h3'])
   expect(done[1]?.text).toContain('so your 4 most recent turn(s) were ROLLED BACK')
   expect(done[1]?.text?.endsWith('  - cat b.txt\n  - cat c.txt\n  - cat d.txt')).toBe(true)
+})
+
+test('the conversation changing is on screen as it changes: said when it happens, on the row that is always there, and in a card that stays open', async ($, on) => {
+  const seen = host(on)
+  await begin($, seen)
+  const row = async () => {
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    const text = ((await ui.find({ key: 'stage-context' }))?.text ?? '').replace(/\s+/g, ' ').trim()
+    const isOpen = (await ui.findAll({ type: 'Text', text: 'the conversation, as Claude will next read it' })).length > 0
+    await ui.unmount()
+    return { text, isOpen }
+  }
+  // The row that is always on screen says the conversation is being watched, and how big it is.
+  expect((await row()).text).toMatch(/Context 0 CLAUDE\.md layers?|Context no CLAUDE\.md here/)
+  expect((await row()).text).toContain('· conversation ~')
+  expect((await row()).text).not.toContain('✎')
+
+  // The person opens the Context card to watch it.
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'stage-context' })
+  await ui.unmount()
+  expect((await row()).isOpen).toBe(true)
+
+  // A turn starts. The card used to close here; it stays, since the turn is
+  // when the conversation changes.
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await seen.settle()
+  expect((await row()).isOpen).toBe(true)
+
+  // Claude edits its context: it is said at once, wherever the person is looking…
+  seen.disk.set(MIRROR, collapse(seen.mirror(), 1, 2, 'grep done: parser.py:142 splits on commas inside quotes.'))
+  await $.tool.call({ tool: 'Bash', command: "hstack ctx collapse 1-2 <<'NOTE'\ngrep done\nNOTE" })
+  expect(seen.toasts.at(-1)).toMatch(/^Claude edited the context: ~[\d.]+k → ~\d+ tokens$/)
+  // …the row carries the mark, the time and the sizes…
+  expect((await row()).text).toMatch(/· conversation ~\d+ ✎ Claude \d\d:\d\d, ~[\d.]+k → ~\d+$/)
+  // …and the open card has the note in its place, marked.
+  expect((await card($)).some(t => /^1 ✎ user\s+\d+\s+grep done: parser\.py:142/.test(t))).toBe(true)
+
+  // The turn ends and the edit is the conversation: the card says so, still open.
+  await $.turn.complete(END)
+  await seen.settle()
+  expect((await row()).isOpen).toBe(true)
+  expect((await card($)).some(t => t.endsWith('It is the conversation now.'))).toBe(true)
+
+  // A second edit, the next turn: a note added. Said again, and the row moves on to it.
+  await $.turn.start({ text: 'next', turnId: 't2' })
+  await seen.settle()
+  seen.disk.set(MIRROR, `${seen.mirror()}\n\n[[CTX_TURN 9 role=notes]]\nNEXT: add a test for quoted commas`)
+  await $.tool.call({ tool: 'Bash', command: "hstack ctx note <<'NOTE'\nNEXT: add a test\nNOTE" })
+  expect(seen.toasts.filter(t => t.startsWith('Claude edited the context')).length).toBe(2)
+  expect((await card($)).some(t => /✎ user\s+\d+\s+NEXT: add a test for quoted commas/.test(t))).toBe(true)
+  expect((await card($)).some(t => /^Claude edited it at \d\d:\d\d: ~\d+ → ~\d+ tokens \(1 note\)\. It becomes the conversation when this turn ends\.$/.test(t))).toBe(true)
+
+  // With live context off, a new turn takes the card back, as it always did.
+  await $.command.run({ ...COMMAND, args: 'context off' })
+  const again = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await again.press({ key: 'stage-context' })
+  await again.unmount()
+  await $.turn.start({ text: 'later', turnId: 't3' })
+  await seen.settle()
+  const closed = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(((await closed.find({ key: 'stage-context' }))?.text ?? '').includes('conversation')).toBe(false)
+  await closed.unmount()
 })
