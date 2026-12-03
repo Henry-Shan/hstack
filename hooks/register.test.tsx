@@ -110,6 +110,9 @@ const DEAD = ndjson(
 
 type Spawned = { argv: readonly string[]; cwd?: string }
 
+/** A loaded file's line in the card: where it comes from, what it costs, which file. */
+const fileRow = async (ui: { find: (q: { key: string }) => Promise<{ text: string } | undefined> }, i: number) => ((await ui.find({ key: `edit-${i}` }))?.text ?? '').replace(/\s+/g, ' ').trim()
+
 /** Everything beneath the plugin: each hook here stands for the engine. */
 function host(on: On, stream: (argv: readonly string[]) => string, project: object = PROJECT) {
   const spawned: Spawned[] = []
@@ -288,8 +291,8 @@ test('the card shows one stage at a time: the one pressed, and nothing when it i
     // Another stage takes the card; the rows above it say what they said.
     await ui.press({ key: 'stage-context' })
     expect(await carded(ui)).toBe(CONTEXT)
-    expect((await ui.find({ key: 'file-0' }))?.text).toBe('global')
-    expect((await ui.find({ key: 'file-1' }))?.text).toBe('repo')
+    expect(await fileRow(ui, 0)).toBe('global ~/.claude/CLAUDE.md')
+    expect(await fileRow(ui, 1)).toBe('repo CLAUDE.md')
     expect(await texts(ui)).not.toContain('✓ lint')
     expect(await row(ui, 'checks')).toBe('● Checks 2 checks passed')
 
@@ -411,9 +414,9 @@ test('context lists instruction files as they load', async ($, on) => {
   await $.classic.InstructionsLoaded({ file_path: '/Users/someone/.claude/CLAUDE.md', memory_type: 'User', load_reason: 'session_start', cwd: '/repo' })
   expect(await row(ui, 'context')).toBe('● Context 3 CLAUDE.md layers')
   await ui.press({ key: 'stage-context' })
-  // Each is a layer, named for where it sits, with its own path beside it.
-  const lines = await texts(ui)
-  for (const label of ['  CLAUDE.md', '  apps/web/CLAUDE.md', '  ~/.claude/CLAUDE.md']) expect(lines).toContain(label)
+  // Each is a line, named for where it sits, with its own path beside it.
+  const lines = [await fileRow(ui, 0), await fileRow(ui, 1), await fileRow(ui, 2)]
+  for (const label of ['CLAUDE.md', 'apps/web/CLAUDE.md', '~/.claude/CLAUDE.md']) expect(lines.some(line => line.endsWith(` ${label}`))).toBe(true)
   // A file written for another tool is heard loading and not shown.
   await $.classic.InstructionsLoaded({ file_path: '/repo/AGENTS.md', memory_type: 'Project', load_reason: 'session_start', cwd: '/repo' })
   expect(await row(ui, 'context')).toBe('● Context 3 CLAUDE.md layers')
@@ -934,7 +937,7 @@ test('with the whole window the card fills it, whatever has or has not happened'
   // kept that — four rows in the corner of an empty screen.
   const whole = await $.ui.mount({ ...PANE, props: { ...PANE.props, placement: 'full', bodyColumns: 200, scroll: { offset: 0, bodyRows: 56 } }, surface: 'terminal' })
   expect(await carded(whole)).toBe(CONTEXT)
-  expect((await whole.find({ key: 'file-1' }))?.text).toBe('repo')
+  expect(await fileRow(whole, 1)).toBe('repo CLAUDE.md')
   // The bar runs the width of the window, with the verdict's place at its end.
   const all = await texts(whole)
   const at = all.indexOf('context ')
@@ -962,10 +965,8 @@ type Typing = Drawing & { input: (target: { key: string; text: string; kind?: 'c
 /** Type into the editor and press Enter — or, with `change`, only type. */
 const type = async (ui: Typing, text: string, kind?: 'change') => ui.input({ key: (await editor(ui)) ?? 'editor-0', text, ...(kind !== undefined ? { kind } : {}) })
 
-const contents = async (ui: Drawing, i: number) => ((await ui.find({ key: `contents-${i}` })) as { props?: { text?: string } } | undefined)?.props?.text
-const progress = async (ui: Drawing) => (await texts(ui)).find(t => /% viewed/.test(t))?.trim()
 
-test('the context card shows every CLAUDE.md layer in full, outermost first, and nothing written for another tool', async ($, on) => {
+test('the CLAUDE.md part lists the files that are loaded, a line each: where each comes from, what it costs, and which file', async ($, on) => {
   const seen = host(on, () => PASSING)
   seen.windowFiles.on = true
   await begin($, seen)
@@ -974,61 +975,23 @@ test('the context card shows every CLAUDE.md layer in full, outermost first, and
     const ui = await $.ui.mount({ ...PANE, surface })
     await ui.press({ key: 'stage-context' })
     await seen.settle()
-    // Two layers, each whole: the person's own, then the repository's. The
-    // memory index the window also holds is not a CLAUDE.md and is not shown.
     expect(await row(ui, 'context')).toBe('● Context 2 CLAUDE.md layers')
-    expect(await contents(ui, 0)).toBe('Lead with the answer.')
-    expect(await contents(ui, 1)).toBe('# Project\n\nUse pnpm.')
-    expect(await ui.find({ key: 'contents-2' })).toBeUndefined()
+    // What Claude Code says it loads, under the name it gives where each
+    // came from — the memory it keeps among them, which is no CLAUDE.md and
+    // was not shown — and then the layer on disk it has not listed.
+    expect(await fileRow(ui, 0)).toBe('Project 2k /repo/CLAUDE.md')
+    expect(await fileRow(ui, 1)).toBe('AutoMem 500 ~/…/memory/MEMORY.md')
+    expect(await fileRow(ui, 2)).toBe('global ~/.claude/CLAUDE.md')
+    expect(await ui.find({ key: 'edit-3' })).toBeUndefined()
+    // A line each: no file is drawn out in the card.
+    expect(await ui.find({ key: 'contents-0' })).toBeUndefined()
     const lines = await texts(ui)
-    expect(lines).toContain('global')
-    expect(lines).toContain('  ~/.claude/CLAUDE.md')
-    expect(lines).toContain('repo')
-    // What a layer costs, where Claude Code says.
-    expect(lines).toContain('  CLAUDE.md  2k')
+    expect(lines.some(t => t.includes('Lead with the answer.'))).toBe(false)
     // And the rest of what the agent is working from, as /context names it.
     expect(lines).toContain('in the window: messages 41k, system tools 18k, memory files 2k')
-    // It all fits the window here, so all of it has been seen: of the 68k in
-    // the window, these layers are 2k.
-    expect(await progress(ui)).toBe('100% viewed · 2k of 68k')
     await ui.press({ key: 'stage-context' })
     await ui.unmount()
   }
-})
-
-test('a long layer is drawn whole, the pane scrolls it, and a note says how far through it one is', async ($, on) => {
-  const seen = host(on, () => PASSING)
-  seen.disk.set('/repo/CLAUDE.md', { text: Array.from({ length: 200 }, (_, i) => `line ${i + 1}`).join('\n') + '\n', version: 2 })
-  await begin($, seen)
-  const at = (offset: number) => ({ ...PANE, props: { ...PANE.props, scroll: { offset, bodyRows: 40 } }, surface: 'terminal' as const })
-  const ui = await $.ui.mount(at(0))
-  await ui.press({ key: 'stage-context' })
-  await seen.settle()
-  // All two hundred lines are in the drawing: nothing is cut off at a count.
-  expect((await contents(ui, 1))?.split('\n').length).toBe(200)
-  // At the top, a fifth or so has been in the window.
-  const top = await progress(ui)
-  expect(top).toMatch(/^1\d% viewed$/)
-  await ui.unmount()
-
-  // The engine moves the window and asks again: the note moves with it, and
-  // is the same words pinned to the window's top.
-  const middle = await $.ui.mount(at(90))
-  await seen.settle()
-  expect(await progress(middle)).toMatch(/^[56]\d% viewed$/)
-  await middle.unmount()
-  const end = await $.ui.mount(at(190))
-  await seen.settle()
-  expect(await progress(end)).toBe('100% viewed')
-  await end.unmount()
-
-  // Claude changes the file: the card is showing what is no longer there.
-  const again = await $.ui.mount(at(0))
-  seen.disk.set('/repo/CLAUDE.md', { text: 'Rewritten by Claude.\n', version: 3 })
-  await $.tool.call({ tool: 'Edit', file_path: '/repo/CLAUDE.md', old_string: 'a', new_string: 'b' })
-  await seen.settle()
-  expect(await contents(again, 1)).toBe('Rewritten by Claude.')
-  await again.unmount()
 })
 
 /** What hstack's own editor is showing: its rows of text, top to bottom. */
@@ -1050,7 +1013,7 @@ test('a layer is edited where it is read, in an editor of hstack\'s own: Enter i
   await seen.settle()
 
   // Each layer has its own way in; the one in view also answers to `e`.
-  expect((await ui.find({ key: 'edit-0' }))?.text).toBe('edit')
+  expect(await fileRow(ui, 0)).toBe('global ~/.claude/CLAUDE.md')
   const opens = seen.opens.length
   await ui.press({ key: 'edit-1' })
   expect(await ui.find({ key: 'editor' })).toBeDefined()
@@ -1128,7 +1091,9 @@ test('a layer is edited where it is read, in an editor of hstack\'s own: Enter i
   expect(await ui.find({ key: 'editor' })).toBeUndefined()
   // Done: the window is given back, to the seat the pane had.
   expect(seen.opens.at(-1)).toEqual({})
-  expect(await contents(ui, 1)).toBe(`# Project\n\n${long}\nNever use npm.\nUse pnpm.!`)
+  // The card is the list of files again, a line each; what was saved is on disk.
+  expect(await fileRow(ui, 1)).toBe('repo CLAUDE.md')
+  expect(seen.disk.get('/repo/CLAUDE.md')?.text).toBe(`# Project\n\n${long}\nNever use npm.\nUse pnpm.!\n`)
   await ui.unmount()
 })
 
@@ -1207,8 +1172,7 @@ test('what was typed and not saved is still there when the layer is edited again
   await seen.settle()
   const after = await $.ui.mount({ ...PANE, surface: 'terminal' })
   await seen.settle()
-  expect(await texts(after)).toContain('This file could not be read.')
-  expect(await after.find({ key: 'edit-0' })).toBeUndefined()
+  expect(await texts(after)).toContain('~/.claude/CLAUDE.md: This file could not be read.')
   await after.unmount()
 })
 

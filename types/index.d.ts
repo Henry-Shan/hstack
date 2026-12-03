@@ -113,12 +113,15 @@ export type HstackStages = {
   selected?: HstackStageName | null
   /**
    * Which part of the Context card is shown, where there is more than one:
-   * the conversation's turns, or the CLAUDE.md layers. The conversation's
-   * own text is the third, and is the editor open on its mirror.
+   * the conversation's turns, the CLAUDE.md layers, or the last request as
+   * it was sent. The conversation's own text is another, and is the editor
+   * open on its mirror.
    */
-  view?: 'turns' | 'layers'
+  view?: 'turns' | 'layers' | 'sent'
   /** The rows the wheel has asked the open editor to move by, summed: the editor scrolls itself. */
   wheel?: number
+  /** How far down its list the card is: the first row shown, of the turns or of the request's items. The card scrolls its lists itself, so that nothing else in the pane moves. */
+  at?: number
   /** The journey whose steps the Verify card shows, by test id, when the person picked one. */
   test?: string
   /** The CLAUDE.md layer open in the Context card's editor, by absolute path. */
@@ -135,6 +138,8 @@ export type HstackStages = {
 export type HstackDoc = {
   path: string
   label: string
+  /** A record of something sent — an item of the last request — and not the thing itself: it is read here, and a save of it is refused. */
+  isRecord?: true
   /** The file as it stands on disk, as far as the pane knows: what was read, or what was last saved. */
   text: string
   /** What `$.fs` calls the file's version: a save lands only while the file still stands at it. */
@@ -183,8 +188,10 @@ export type HstackContext = {
     cost?: { read: number; written: number }
     at: number
     by: 'claude' | 'you'
-    /** `accepted`: waiting for the turn to end. `applied`: it is the transcript. `void`: the transcript changed under it. */
-    state: 'accepted' | 'applied' | 'rejected' | 'void'
+    /** `accepted`: waiting for the turn to end. `applied`: it is the transcript. `void`: the transcript changed under it. `undone`: taken back — dropped while it waited, or its messages handed back to the engine. */
+    state: 'accepted' | 'applied' | 'rejected' | 'void' | 'undone'
+    /** How many edits an undo took back; `added` is then the messages that came back. */
+    undid?: number
     /** How an applied edit became the transcript: handed over as the turn ended, or stood in for the engine's own summary when the window filled mid-turn. */
     via?: 'turn' | 'window'
     before: number
@@ -197,6 +204,10 @@ export type HstackContext = {
   }
   /** How many edits have become the transcript. */
   applied: number
+  /** The edits that can be undone, oldest first: when, by whom, the size before and after, and how many messages each took away. The messages themselves are files beside the mirror. */
+  versions?: { n: number; at: number; by: 'claude' | 'you'; before: number; after: number; back: number }[]
+  /** An undo that waits for the turn to end: of how many edits, asked by whom. */
+  undo?: { count: number; by: 'claude' | 'you' }
   /** What the ported budget controller remembers: the tiers it has nudged at, and its count of nudges. */
   budget?: { nudged: number[]; isFinalized: boolean; tokRatio: number; nNudges: number; nRetryOnLimit?: number; nTurnsRolledBack?: number; consecRollbacks?: number }
   /** The commands whose turns were rolled back at the limit, newest last: the original's ledger. */
@@ -223,7 +234,7 @@ export type HstackUsage = {
   /** What fills it, largest first, as /context names the parts: an estimate. */
   parts?: { name: string; tokens: number }[]
   /** The instruction and memory files that are in the window, and how much of it each takes. */
-  files?: { path: string; tokens: number }[]
+  files?: { path: string; tokens: number; type?: string }[]
   /** Where the engine compacts by itself, in tokens; absent where it does not. */
   threshold?: number
 }

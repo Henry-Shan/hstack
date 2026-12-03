@@ -21,7 +21,7 @@ components) and then rebuilt here from scratch to work in any repository.
 | Viewer | `lib/view.mjs`, `lib/serve.mjs` | the journeys as a live page, served to this machine only: every step with its real screen |
 | Editor | `hooks/editor.tsx` | an editor of hstack's own, drawn in the pane, for the files Claude works under |
 | Live context | `hooks/clm/` | the context management of the Context Language Models research code, ported to TypeScript — under that code's licence, CC BY-NC 4.0 |
-| | `hooks/context.ts`, `hooks/live.ts`, `lib/live.mjs` | that code fitted to Claude Code: the transcript to its shape and back, when an edit can take hold, the mirror's home and Claude's commands for it |
+| | `hooks/context.ts`, `hooks/live.ts`, `hooks/versions.ts`, `lib/live.mjs` | that code fitted to Claude Code: the transcript to its shape and back, when an edit can take hold, the mirror's home and Claude's commands for it |
 
 0.2.0 added the last row and redrew the pane as the five stages the whole
 thing started from — briefing, map, pre-flight, clicker, proof — always on
@@ -180,7 +180,7 @@ while the engine compacted at a hundred thousand, and the readout said
 
 ## Verified, and how
 
-- 161 engine tests (one of them the viewer's page in a real browser), 94
+- 167 engine tests (one of them the viewer's page in a real browser), 104
   pane tests — 12 of them the port against the original — and 9 fixture
   tests in a real browser: all of hstack's own checks, run with
   `hstack check --all`
@@ -346,6 +346,51 @@ while the engine compacted at a hundred thousand, and the readout said
   was given that edit — 130k to 65k, no summary written — and Claude went
   on to run the three remaining commands and answer. What it was told
   after each was `[context: ~65251/94952 tokens]`, with no nudge
+- what the engine does with messages handed back, found with a throwaway
+  plugin in five live sessions: a message dropped by a compaction is still
+  known by its old handle and comes back whole; a handle the engine has
+  never seen is no error, the message is built from the role, text and tool
+  blocks sent with it; thinking comes back as an empty "(no content)"
+  message; the first message handed back by an old handle loses the
+  reminders the engine attaches to it. Cache after the restore: 84.6k of 98k
+  read where nothing had thinking, 69.7k of 98k where the second step began
+  with a thinking block
+- undo, live, default permission mode, no prompts: Claude collapsed three
+  9 KB outputs (`edit 1 … ~9.6k → ~459 tokens  6 messages to bring back`,
+  a 38 KB version file beside the mirror); told to take it back it ran
+  `hstack ctx undo`; the turn ended with "Conversation compacted", the
+  mirror again had `role=tool` turns at 2, 4 and 6, and asked for the second
+  command's last line without running anything it answered
+  `second-ends-HERON`. The card: "Claude undid the last edit at 15:16: 6
+  messages came back as they were … read 27k from the cache and 59k anew"
+- two versions back, live: two more collapses, then `/hstack context undo
+  2` typed by the person ("The last 2 edits will be undone when the next
+  turn ends: 4 messages (~6k tokens) come back"); after the next turn Claude
+  gave both `first-ends-KESTREL` and `second-ends-HERON`, and the request
+  after the undo read 87k from the cache and 6.2k anew
+- the card's buttons, live, by mouse: `undo the last edit` turned the row
+  into "undo of the last edit waits for the turn to end · keep the edit",
+  `keep the edit` turned it back, and a second press undid it at the turn's
+  end
+- a docked pane in a 32-row terminal, live: the turn list showed 9 turns
+  under its summary and 13 after one notch of the wheel, the card's border
+  on the row after; the CLAUDE.md part read `User 495 ~/.claude/CLAUDE.md`
+  and `Project 16 …/CLAUDE.md`, a line each
+- a list scrolled by the card, live, in a 66-turn conversation: docked, 15
+  notches took the list to "16–26 of 66" with the pane's title, bar and
+  stages where they were; in the whole window, 12 more notches over the
+  right side moved the list and left the three stages on the left on the
+  rows they were on; a turn pressed showed `‹ back` over its text, and
+  that brought the list back
+- the request as it was sent, read back out of Claude Code's own
+  transcript: on two scratch sessions and on a day-old session of 688
+  messages, every message the last request names was found by its hash —
+  the SHA-256 of the message as JSON with its keys in order — with none
+  missing, in under a second for a 50 MB transcript. Live, the card's
+  `request` part listed 22 tools, 3 parts of system prompt and 11 messages
+  with cache marks on two of the system parts, and item 26, pressed, was
+  the first message as it went: `<system-reminder> Codebase and user
+  instructions are shown below…`
 - a conversation of 458 KB and 5,711 lines in the card's editor, live: the
   text was on screen 0.7 s after `conversation` was pressed, in eight
   pieces; the wheel moved it in the docked pane; a click gave it the keys;
@@ -409,6 +454,11 @@ while the engine compacted at a hundred thousand, and the readout said
 
 ## Not verified
 
+- an undo after Claude Code was restarted: the old handles are then
+  unknown and the messages are built from what the version holds, which the
+  experiment showed works within one run, not across a restart
+- an undo of an edit that took away a picture in a tool result: by its old
+  handle it should return whole, built from the version it returns as text
 - Windows, and Linux beyond reasoning
 - Node 18–24 (developed on 26; the code avoids newer APIs but was not run there)
 - a Claude Code too old to load mods
@@ -425,6 +475,13 @@ while the engine compacted at a hundred thousand, and the readout said
   seen to, in one or two runs with one model; when the question could be
   answered from what was already read, it answered instead
 - the announcement of an edit on surfaces other than the terminal
+- the request's record in a transcript is Claude Code's own and written
+  down nowhere: it was read as versions 2.1.334 and 2.1.335 write it. A
+  message the request names and no row holds is shown as missing and
+  counted, never guessed
+- editing from the request: an item is read there, and edited in the
+  conversation or the CLAUDE.md files; which turn of the mirror a message
+  of the request is, is not worked out
 - vi's Escape: it never reaches a pane's editor. `jk` stands in; where the
   surface takes the window on Escape the editor is meant to be in normal
   mode when the keys come back, and that was neither tested nor tried live

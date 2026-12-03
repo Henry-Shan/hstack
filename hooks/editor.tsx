@@ -50,6 +50,8 @@ export type EditorProps = {
   left?: number
   /** The rows the wheel has asked for, summed by the hooks module: the editor moves its window by what is new. */
   wheel?: number
+  /** The text is a record, to be read: nothing typed changes it, so there is never anything unsaved to be stuck on. */
+  isReadOnly?: true
 }
 
 /** Where the text was before a change: what `u` goes back to. */
@@ -775,7 +777,19 @@ const Editor: ClientModule<EditorProps, State> = (props, surface) => {
   surface.onKey(e => {
     // A save on its way is not typed under.
     if (s.out !== undefined) return
-    const out = vim(s, e, { width, tall, now: Date.now() }, s.isDirty)
+    let out = vim(s, e, { width, tall, now: Date.now() }, s.isDirty)
+    // A record is read, not written: a key that would change it, or begin
+    // typing, does neither and says why; `:w` has nothing to save, and `:wq`
+    // is `:q`. It was editable, and left a person with "not saved" on a text
+    // that could not be saved.
+    if (props.isReadOnly === true) {
+      const isChange = out.s.lines !== s.lines || out.s.mode === 'insert'
+      const ask = out.ask === 'save' ? undefined : out.ask === 'savequit' || out.ask === 'discard' ? ('quit' as const) : out.ask
+      out = {
+        s: isChange || out.ask === 'save' ? { ...out.s, lines: s.lines, row: s.row, col: s.col, mode: 'normal', pending: '', cmd: '', undo: s.undo, redo: s.redo, reg: s.reg, note: 'a record of what was sent: it is read here, and edited in conversation, turns or CLAUDE.md' } : out.s,
+        ...(ask !== undefined ? { ask } : {}),
+      }
+    }
     const isDirty = s.isDirty || out.s.lines !== s.lines
     // Said once, when it becomes so: the hooks module does not take a text
     // with something unsaved in it out from under the person.
@@ -831,7 +845,7 @@ const Editor: ClientModule<EditorProps, State> = (props, surface) => {
           </Text>
         </Box>
         <Text dimColor>{`${s.row + 1}/${s.lines.length}${s.isDirty ? ' · not saved' : ''}`}</Text>
-        <Button
+        {props.isReadOnly !== true && <Button
           key="save"
           label=":w save"
           plain
@@ -840,7 +854,7 @@ const Editor: ClientModule<EditorProps, State> = (props, surface) => {
             const sending = s.out === undefined ? asks('save', s, s.isDirty) : undefined
             if (sending !== undefined) surface.setState({ ...s, top, out: sending })
           }}
-        />
+        />}
         <Button
           key="done"
           label=":q done"

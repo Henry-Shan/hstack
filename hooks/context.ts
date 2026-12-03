@@ -71,7 +71,8 @@ const HEADERLIKE = /^(\\*)(\[\[CTX_TURN[ \]\s])/gm
 export const escape = (body: string): string => body.replace(HEADERLIKE, (_, slashes: string, start: string) => `\\${slashes}${start}`)
 export const unescape = (body: string): string => body.replace(HEADERLIKE, (_, slashes: string, start: string) => (slashes.length > 0 ? `${slashes.slice(1)}${start}` : start))
 
-const isEmpty = (row: Row): boolean => row.text.trim() === '' && row.toolUses.length === 0 && (row.toolResults?.length ?? 0) === 0
+/** Does a message say nothing — thinking, mostly, which the transcript keeps as a message of its own? */
+export const isEmpty = (row: Row): boolean => row.text.trim() === '' && row.toolUses.length === 0 && (row.toolResults?.length ?? 0) === 0
 
 /** Is this message of the transcript a note — text written into the context by an edit, since made part of it? */
 export const isNote = (row: Row): boolean => row.role === 'user' && (row.toolResults?.length ?? 0) === 0 && NOTE.test(row.text)
@@ -339,6 +340,8 @@ export const HOST_WORDS = {
     "- `hstack ctx collapse 7-19 <<'NOTE'` … `NOTE` replaces those turns with your note: the",
     '  python above, packaged. `hstack ctx drop 3,5,8-12` removes turns.',
     "- `hstack ctx note <<'NOTE'` … `NOTE` adds a note of your own after the last turn: a tracker, a plan.",
+    '- `hstack ctx undo` takes your last edit back, `hstack ctx undo 2` the last two: when this turn ends the',
+    '  turns it replaced return as they were, tool calls included. `hstack ctx versions` lists what can be undone.',
     'These commands edit the mirror for you: what a result then says of `LIVE_CTX_MAIN.txt` is about them.',
     'A turn you leave exactly as it is stays whole, tool calls included; one you reword becomes',
     'text. The request you are working on is pinned too: dropped, it is put back. A note you',

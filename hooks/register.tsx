@@ -51,8 +51,8 @@ import type { HstackCheck, HstackContext, HstackDoc, HstackJourney, HstackLive, 
 
 import { managingContext } from './clm/prompts'
 import { HOST_WORDS, pieces, short } from './context'
-import { after, answer, byHand, handOver, metered, mirror, switchLive } from './live'
-import type { Policy, Size } from './live'
+import { after, answer, askUndo, byHand, dropUndo, handOver, metered, mirror, switchLive } from './live'
+import type { Asked, Policy, Size } from './live'
 
 const PANE = 'hstack'
 const TITLE = 'hstack'
@@ -583,8 +583,69 @@ async function converse($: Engine, seek?: string): Promise<void> {
   await toTop($)
 }
 
+/**
+ * Read the last request as it was sent.
+ *
+ * The conversation's mirror is a rendering of the conversation. It is not
+ * what the model is sent: the tools are not in it, nor the system prompt, nor
+ * the messages Claude Code puts in itself. Asked "are you sure that's the
+ * thing being loaded into context?", the answer was no. Claude Code records
+ * each request in the session's transcript, and the engine reads the last
+ * one back out of it, every message checked against the name the request
+ * gave it.
+ */
+async function readSent($: Engine): Promise<void> {
+  if (isReadingSent) return
+  isReadingSent = true
+  try {
+    const { transcriptPath } = await $.session.info()
+    const session = await $.session.id()
+    const ran = await $.process.run(['node', engine($), 'request', '--transcript', transcriptPath, '--session', session], { timeoutMs: 60_000 })
+    const said = ran.stdout.trim()
+    let found: Sent | { error: string } | undefined
+    try {
+      // Where it is long, the line of output is not all of it: the file is.
+      const first = JSON.parse(said) as Sent | { error: string }
+      if ('error' in first) found = first
+      else if (first.items[0] !== undefined) found = JSON.parse(await $.fs.read(first.items[0].file.replace(/[^/]+$/, 'manifest.json'))) as Sent
+    } catch {
+      const at = /"file":"([^"]+\/)\d{4}-[a-z]+\.txt"/.exec(said)?.[1]
+      if (at !== undefined) found = JSON.parse(await $.fs.read(`${at}manifest.json`)) as Sent
+    }
+    sentNow = found ?? { error: ran.exitCode === 0 ? 'the request could not be read' : said.slice(0, 300) || 'the request could not be read' }
+  } catch (err) {
+    sentNow = { error: `the request could not be read: ${err instanceof Error ? err.message : String(err)}` }
+  } finally {
+    isReadingSent = false
+  }
+  await edited($)
+}
+
+/** Open one item of the request, to be read: its text as it was sent. */
+async function seeSent($: Engine, item: SentItem): Promise<void> {
+  const file = { label: `sent ${item.n} · ${item.kind === 'message' ? item.label : item.kind === 'tool' ? `tool ${item.label}` : item.label}`, path: item.file }
+  await load($, file)
+  await update($, docs, all => {
+    const now = all[file.path]
+    return now !== undefined ? { ...all, [file.path]: { ...now, isRecord: true as const } } : all
+  })
+  await update($, stages, s => {
+    const { seek: _seek, ...rest } = s
+    return { ...rest, selected: 'context' as const, file: file.path, isEditing: true }
+  })
+  await toTop($)
+}
+
+/** The item of the request before or after the one being read. */
+async function stepSent($: Engine, path: string, by: number): Promise<void> {
+  if (sentNow === undefined || 'error' in sentNow) return
+  const at = sentNow.items.findIndex(item => item.file === path)
+  const to = sentNow.items[at + by]
+  if (at >= 0 && to !== undefined) await seeSent($, to)
+}
+
 /** Leave the conversation's text for another part of the card — unless something typed in it is not saved. */
-async function part($: Engine, view: 'turns' | 'layers'): Promise<void> {
+async function part($: Engine, view: 'turns' | 'layers' | 'sent'): Promise<void> {
   const st = await read($, stages)
   if (st.isEditing === true && st.file !== undefined && dirty.has(st.file)) {
     const path = st.file
@@ -592,8 +653,12 @@ async function part($: Engine, view: 'turns' | 'layers'): Promise<void> {
     return
   }
   if (st.isEditing === true) await shut($)
-  await update($, stages, s => ({ ...s, view }))
+  await update($, stages, s => {
+    const { at: _at, ...rest } = s
+    return { ...rest, view }
+  })
   await toTop($)
+  if (view === 'sent') void readSent($)
 }
 
 /** Put the pane's window back at the start of what is drawn in it. */
@@ -648,6 +713,17 @@ let escapes = 0
 const dirty = new Set<string>()
 // The mirror's text as the card last asked for it, by the count of its rewrites.
 let mirrorShown = -1
+// The last request as it was sent, item by item, as the engine read it out of
+// Claude Code's own transcript: see lib/request.mjs. Not kept in the
+// session's state — it is a reading, taken again when asked for.
+type SentItem = { n: number; kind: 'tool' | 'system' | 'message'; label: string; chars: number; says: string; file: string; tokens?: number; isMark?: true; holds?: string }
+type Sent = { at: string | null; model: string | null; usage: { fresh: number; cacheRead: number; cacheWrite: number } | null; unresolved: number; count: { tools: number; system: number; messages: number }; items: SentItem[] }
+// The list the card is showing — the turns, or the request's items — as it
+// was last drawn: how many rows it has and how many fit. The wheel is held to
+// that.
+let listMost = 0
+let sentNow: Sent | { error: string } | undefined
+let isReadingSent = false
 // A text too long to hand the editor whole — a drawing module is given a
 // hundred thousand characters at most — goes to it in pieces, the next when
 // the editor says it has the last; and a save of one comes back the same way.
@@ -814,6 +890,31 @@ async function saved($: Engine, path: string, typed: string): Promise<void> {
   if (said !== null) await update($, docs, all => (all[path] !== undefined ? { ...all, [path]: { ...all[path], note: said } } : all))
 }
 
+/** What asking for an undo came to, in the person's words: for them it happens when the next turn ends. */
+function undoSaid(asked: Asked): string {
+  const parts: string[] = []
+  if (asked.dropped) parts.push('The edit that was waiting is dropped: it had not become the conversation, which stays as it is.')
+  if (asked.queued > 0) parts.push(`${asked.queued === 1 ? 'The last edit' : `The last ${asked.queued} edits`} will be undone when the next turn ends: ${count(asked.back, 'message')} (~${short(asked.grow)} tokens) come back as they were.`)
+  if (asked.why !== undefined) parts.push(asked.queued > 0 || asked.dropped ? `${asked.why[0]?.toUpperCase() ?? ''}${asked.why.slice(1)}.` : `Nothing to undo: ${asked.why}.`)
+  return parts.join(' ')
+}
+
+/** The person asks, in the card or by command, for the last edits of the conversation to be undone. */
+async function undoEdit($: Engine, howMany: number): Promise<string> {
+  const { policy, size } = await sizing($)
+  const said = undoSaid(await askUndo($, howMany, 'you', policy, size))
+  try {
+    $.ui.toast(said)
+  } catch {
+    /* the card says it too */
+  }
+  return said
+}
+
+async function keepEdit($: Engine): Promise<void> {
+  await dropUndo($)
+}
+
 // A save that would empty a file, or take most of it away, is asked for
 // twice: the text it was first refused for, by path.
 const doubted = new Map<string, string>()
@@ -839,6 +940,11 @@ const doubted = new Map<string, string>()
 async function save($: Engine, path: string, typed: string): Promise<void> {
   const open = (await read($, docs))[path]
   if (open === undefined) return
+  // A record of what was sent is read, not rewritten: changing the file would change nothing that is sent.
+  if (open.isRecord === true) {
+    await update($, docs, all => ({ ...all, [path]: { ...open, note: 'this is a record of what was sent, and saving it would change nothing: edit the conversation or the CLAUDE.md files, and the next request is different', isProblem: true } }))
+    return
+  }
   // Every Enter draws the field anew, whatever comes of it. A text field is
   // emptied by the surface when it is submitted, as a prompt box is, and is
   // given its `value` again only if the value has changed — which, after a
@@ -1011,7 +1117,7 @@ async function meter($: Engine, withParts = false): Promise<void> {
       .map(c => ({ name: c.name, tokens: c.tokens }))
     // The files Claude Code itself says are in the window — its own account
     // of what was plugged in, which is better than any guess from the disk.
-    const inWindow = (breakdown?.memoryFiles ?? []).filter(m => typeof m.path === 'string' && m.path !== '').map(m => ({ path: m.path, tokens: m.tokens }))
+    const inWindow = (breakdown?.memoryFiles ?? []).filter(m => typeof m.path === 'string' && m.path !== '').map(m => ({ path: m.path, tokens: m.tokens, ...(typeof m.type === 'string' && m.type !== '' ? { type: m.type } : {}) }))
     await update($, usage, was => ({
       percent, window: context.window,
       ...(context.tokens !== undefined ? { tokens: context.tokens } : {}),
@@ -1041,6 +1147,21 @@ async function sizing($: Engine): Promise<{ policy: Policy; size: Size }> {
   // where the engine never does.
   const limit = used?.threshold ?? used?.window
   return { policy: facts?.context ?? {}, size: { ...(used?.tokens !== undefined ? { tokens: used.tokens } : {}), ...(limit !== undefined ? { window: limit } : {}), ...(used?.threshold !== undefined ? { threshold: used.threshold } : {}) } }
+}
+
+/** A sentence as the rows it takes at a width, broken at its spaces: each is then a row of a list, and can be scrolled as one. */
+function fold(text: string, width: number): string[] {
+  const w = Math.max(12, width)
+  const rows: string[] = []
+  let row = ''
+  for (const word of text.split(/\s+/).filter(Boolean)) {
+    if (row !== '' && row.length + 1 + word.length > w) {
+      rows.push(row)
+      row = word
+    } else row = row === '' ? word : `${row} ${word}`
+  }
+  if (row !== '') rows.push(row)
+  return rows
 }
 
 /** A line of someone's text as a label can hold it: escape sequences gone, every other control character a space. */
@@ -1200,7 +1321,7 @@ export const register: Register = on => {
     await $.command.register({
       name: 'hstack',
       description: 'Switch hstack on in this session and show its pane; `off` switches it off, `pause` and `resume` its end-of-turn gate, `context` lets Claude edit its own context',
-      argumentHint: '[off|pause|resume|context|context off]',
+      argumentHint: '[off|pause|resume|context|context off|context undo]',
     })
     const started = await next(e)
     // A session being resumed, or the plugin reloaded, was already asked in.
@@ -1229,6 +1350,9 @@ export const register: Register = on => {
     // `/hstack context`: let Claude edit the conversation it reads. Its own
     // switch, off until asked for: it changes what a session is, not only
     // what is checked at its end.
+    // `/hstack context undo`, or `undo 3`: the last edits of the conversation, taken back.
+    const undoing = /^context undo(?: ([1-9]\d?))?$/.exec(arg)
+    if (undoing !== null) return { text: (await isLive($)) ? await undoEdit($, Number(undoing[1] ?? 1)) : 'Live context is not on in this session: there is no edit of the conversation to undo.' }
     if (arg === 'context' || arg === 'context on' || arg === 'context off') {
       await update($, isContextOff, () => arg === 'context off')
       const { policy, size } = await sizing($)
@@ -1313,6 +1437,8 @@ export const register: Register = on => {
 
   on('turn.complete', async ($, e, next) => {
     const completed = await next(e)
+    // The request that was just answered is the one to show, where the card is showing requests.
+    if (e.agentId === undefined && (await read($, isOn)) && (await read($, stages)).view === 'sent') void readSent($)
     // An edit Claude made to its context this turn becomes the transcript
     // here: the one moment a plugin may replace it.
     if (e.agentId === undefined && (await isLive($))) {
@@ -1526,8 +1652,18 @@ export const register: Register = on => {
   on('ui.scroll', { requestId: PANE }, async ($, e, next) => {
     if (e.origin.kind !== 'person') return next(e)
     const st = await read($, stages)
-    if (st.isEditing !== true || st.selected !== 'context') return next(e)
-    await update($, stages, s => ({ ...s, wheel: (s.wheel ?? 0) + e.by }))
+    if (st.selected !== 'context') return next(e)
+    if (st.isEditing === true) {
+      await update($, stages, s => ({ ...s, wheel: (s.wheel ?? 0) + e.by }))
+      return {}
+    }
+    // A list — the turns, the request's items — is scrolled by the card, a
+    // row for a row, and the pane's own window stays where it is. Scrolled by
+    // the pane, the stages went with it and were drawn again where its window
+    // had got to: "as I scroll on the right, the left side flickers and jumps".
+    const view = st.view === 'sent' ? 'sent' : (await read($, context)).isOn ? (st.view ?? 'turns') : 'layers'
+    if (view === 'layers') return next(e)
+    await update($, stages, s => ({ ...s, at: Math.max(0, Math.min(listMost, (s.at ?? 0) + e.by)) }))
     return {}
   }).catch(($, e, next) => next(e))
 
@@ -1607,6 +1743,14 @@ export const register: Register = on => {
     for (const heard of st.instructions) if (isClaudeFile(heard.path) && !files.some(f => f.path === heard.path)) files.push(heard)
     for (const m of sized) if (isClaudeFile(m.path) && !files.some(f => f.path === m.path)) files.push({ label: nameOf(m.path), path: m.path })
     const sizeOf = (path: string) => sized.find(m => m.path === path)?.tokens
+    // What Claude Code says it loads, each with the name it gives where it
+    // came from (User, Project, Local, AutoMem…); then any CLAUDE.md found on
+    // disk for this directory that it has not listed, under its level's name.
+    const LEVEL: Record<string, string> = { global: 'global', above: 'above', repo: 'repo', folder: 'folder' }
+    const loadedFiles: { label: string; path: string; kind: string }[] = [
+      ...sized.map(m => ({ label: nameOf(m.path), path: m.path, kind: m.type ?? 'loaded' })),
+      ...files.filter(f => !sized.some(m => m.path === f.path)).map(f => ({ label: f.label, path: f.path, kind: LEVEL[f.layer ?? (f.path.includes('/.claude/') ? 'global' : 'folder')] ?? 'folder' })),
+    ]
     const proofVerdict = runIsCurrent ? r.proof : undefined
 
     type Tone = 'off' | 'on' | 'busy' | 'good' | 'bad' | 'warn'
@@ -1938,7 +2082,13 @@ export const register: Register = on => {
           : last.state === 'rejected'
             ? `${who === 'You' ? 'Your' : "Claude's"} edit at ${when} was not accepted: ${last.why ?? 'it did not fit'}.`
             : last.state === 'void'
-              ? `${who === 'You' ? 'Your' : "Claude's"} edit at ${when} was dropped: the conversation changed under it.`
+              ? last.why !== undefined && last.why.startsWith('nothing was undone')
+                ? `At ${when} ${last.why}.`
+                : `${who === 'You' ? 'Your' : "Claude's"} edit at ${when} was dropped: the conversation changed under it.`
+              : last.state === 'undone'
+                ? last.undid !== undefined
+                  ? `${who} undid ${last.undid === 1 ? 'the last edit' : `the last ${last.undid} edits`} at ${when}: ${count(last.added, 'message')} came back as ${last.added === 1 ? 'it was' : 'they were'}, ~${short(last.before)} → ~${short(last.after)} tokens.`
+                  : `The edit of ${when} was taken back before it became the conversation.`
               : `${who} edited it at ${when}: ${sizes}. ${last.state === 'applied' ? (last.via === 'window' ? 'It is the conversation now: when the window filled mid-turn, it stood in for the summary the engine would have written.' : 'It is the conversation now.') : who === 'You' ? 'It becomes the conversation when the next turn ends.' : 'It becomes the conversation when this turn ends.'}`
       // The task is protected and out of the mirror: it leads the list, unnumbered.
       const task = (held.turns ?? []).find(t => t.n === 0)
@@ -1961,10 +2111,6 @@ export const register: Register = on => {
       // the rest: a conversation of thousands of turns is then no more to
       // draw than one of fifty, and none of it is cut off — "… 73 earlier
       // turns: in the editor" was the cap this replaces.
-      const lead = (isWide ? 3 : above) + 4 + (came !== undefined ? 2 : 0) + (held.limit !== undefined ? 2 : 0)
-      const from = Math.max(0, Math.min(tail.length, e.props.scroll.offset - lead - 40))
-      const upTo = Math.max(from, Math.min(tail.length, e.props.scroll.offset - lead + e.props.scroll.bodyRows + 40))
-      const drawnTurns = tail.slice(from, upTo)
       // What the last response read from the cache, and what it read anew.
       const cached = held.cache !== undefined ? `cache: ${short(held.cache.read)} read, ${short(held.cache.written)} read anew at the last request` : undefined
       const cost = last?.cost !== undefined ? ` The request after it read ${short(last.cost.read)} from the cache and ${short(last.cost.written)} anew.` : ''
@@ -1977,52 +2123,98 @@ export const register: Register = on => {
         env !== undefined && env.nCtxRejected > 0 ? `${env.nCtxRejected} refused` : '',
         (held.budget?.nNudges ?? 0) > 0 ? count(held.budget?.nNudges ?? 0, 'nudge') : '',
       ].filter(Boolean).join(', ')
-      return (
-        <Box flexDirection="column" marginTop={held.isOn ? 0 : 1} marginBottom={held.isOn ? 1 : 0}>
-          <Box flexDirection="row" gap={1}>
-            <Box flexGrow={1} flexShrink={1}>
-              <Text wrap="truncate-end">
-                <Text bold>live context</Text>
-                <Text dimColor>{'  the conversation, as Claude will next read it'}</Text>
-              </Text>
-            </Box>
-            {held.isOn && held.path !== undefined && (
-              <Box flexShrink={0}>
-                <Button key="edit-live" label="edit" plain dimColor onPress={() => edit($, { label: 'live context', path: held.path ?? '' })} />
-              </Box>
-            )}
+      const heading = (
+        <Box flexDirection="row" gap={1}>
+          <Box flexGrow={1} flexShrink={1}>
+            <Text wrap="truncate-end">
+              <Text bold>live context</Text>
+              <Text dimColor>{'  the conversation, as Claude will next read it'}</Text>
+            </Text>
           </Box>
-          {!held.isOn && quiet('Off. /hstack context switches it back on: Claude may then edit the conversation it reads, and so may you.')}
-          {held.isOn && quiet(`${count(held.count ?? turns.length, 'turn')}, ${real !== undefined ? short(real) : `~${short(held.tokens ?? 0)}`} tokens${counted !== '' ? `, ${counted}` : ''}${tail.length > 0 ? ' · press a turn to edit' : ''}`)}
-          {held.isOn && cached !== undefined && quiet(cached)}
-          {held.isOn && came !== undefined && (
+          {held.isOn && held.path !== undefined && (
+            <Box flexShrink={0}>
+              <Button key="edit-live" label="edit" plain dimColor onPress={() => edit($, { label: 'live context', path: held.path ?? '' })} />
+            </Box>
+          )}
+        </Box>
+      )
+      if (!held.isOn) {
+        return (
+          <Box flexDirection="column" marginTop={1}>
+            {heading}
+            {quiet('Off. /hstack context switches it back on: Claude may then edit the conversation it reads, and so may you.')}
+          </Box>
+        )
+      }
+      // What is said of the conversation stands over its list only while the
+      // list is at its top: docked, a pane has few rows, and five of them
+      // standing still over a list of four was the list. The first notch of
+      // the wheel gives those rows to the list; each one after is a turn.
+      const limit =
+        held.limit === undefined
+          ? undefined
+          : held.limit.isFinal === true
+            ? `At ${new Date(held.limit.at).toTimeString().slice(0, 5)} the window filled with no edit of Claude's to make room: it was given one last request to put its context in order before the engine summarizes.`
+            : `At ${new Date(held.limit.at).toTimeString().slice(0, 5)} the window filled with no edit of Claude's to make room: its ${count(held.limit.dropped, 'newest turn')} ${held.limit.dropped === 1 ? 'was' : 'were'} rolled back (retry ${held.limit.retry} of ${held.limit.of}) and it was told to condense.`
+      const said = came !== undefined ? `${came}${cost}` : undefined
+      // What can be taken back: an edit still waiting, and the edits that
+      // became the conversation, whose messages are kept beside the mirror.
+      const kept = held.versions?.length ?? 0
+      const isWaiting = held.pending !== undefined
+      const undoRow = held.undo !== undefined || kept > 0 || isWaiting
+      const over = 2 + (undoRow ? 1 : 0) + (cached !== undefined ? 1 : 0) + (said !== undefined ? fold(said, room + 2).length : 0) + (limit !== undefined ? fold(limit, room + 2).length : 0) + (task !== undefined ? 1 : 0)
+      const fits = Math.max(4, inner - 2)
+      // As far as the wheel goes: nowhere, where the turns all show under
+      // what is said of them; else a notch for those rows, and one a turn.
+      listMost = tail.length <= Math.max(3, fits - over) ? 0 : Math.max(1, tail.length + 1 - fits)
+      const at = Math.max(0, Math.min(listMost, st.at ?? 0))
+      const isTop = at === 0
+      const rowsNow = isTop ? Math.max(3, fits - over) : fits
+      const from = Math.max(0, at - 1)
+      const upTo = Math.min(tail.length, from + rowsNow)
+      return (
+        <Box flexDirection="column">
+          {isTop && heading}
+          {isTop && quiet(`${count(held.count ?? turns.length, 'turn')}, ${real !== undefined ? short(real) : `~${short(held.tokens ?? 0)}`} tokens${counted !== '' ? `, ${counted}` : ''}${tail.length > 0 ? ' · press a turn to edit' : ''}`)}
+          {isTop && cached !== undefined && quiet(cached)}
+          {isTop && said !== undefined && (
             <Text color={last?.state === 'rejected' || last?.state === 'void' ? 'warning' : undefined} wrap="wrap">
-              {`${came}${cost}`}
+              {said}
             </Text>
           )}
-          {held.isOn && held.limit !== undefined && (
+          {isTop && undoRow && (
+            <Box flexDirection="row" gap={2}>
+              <Box flexShrink={1}>
+                <Text dimColor wrap="truncate-end">
+                  {held.undo !== undefined
+                    ? `undo of ${held.undo.count === 1 ? 'the last edit' : `the last ${held.undo.count} edits`} waits for the turn to end`
+                    : `${isWaiting ? 'an edit is waiting' : ''}${isWaiting && kept > 0 ? ' · ' : ''}${kept > 0 ? `${count(kept, 'edit')} can be undone` : ''}`}
+                </Text>
+              </Box>
+              <Box flexShrink={0}>
+                {held.undo !== undefined ? <Button key="undo-keep" label="keep the edit" plain dimColor onPress={() => keepEdit($)} /> : <Button key="undo-edit" label="undo the last edit" plain dimColor onPress={() => undoEdit($, 1)} />}
+              </Box>
+            </Box>
+          )}
+          {isTop && limit !== undefined && (
             <Text color="warning" wrap="wrap">
-              {held.limit.isFinal === true
-                ? `At ${new Date(held.limit.at).toTimeString().slice(0, 5)} the window filled with no edit of Claude's to make room: it was given one last request to put its context in order before the engine summarizes.`
-                : `At ${new Date(held.limit.at).toTimeString().slice(0, 5)} the window filled with no edit of Claude's to make room: its ${count(held.limit.dropped, 'newest turn')} ${held.limit.dropped === 1 ? 'was' : 'were'} rolled back (retry ${held.limit.retry} of ${held.limit.of}) and it was told to condense.`}
+              {limit}
             </Text>
           )}
-          {held.isOn && task !== undefined && quiet(`${' '.repeat(wide)}   ${'task'.padEnd(11)} ${sized(task.tokens).padStart(5)}  ${plain(task.says)}`)}
-          {held.isOn && from > 0 && <Box height={from} />}
-          {held.isOn &&
-            drawnTurns.map(t => (
-              // A turn is a way in: pressed, the editor opens on the mirror
-              // with that turn at the top of the window.
-              <Button key={`turn-${t.n}`} plain dimColor={t.isNote !== true} onPress={() => edit($, { label: 'live context', path: held.path ?? '' }, `[[CTX_TURN ${t.n} `)}>
-                {/* A button's label may hold no control character, and a
-                    tool's output is full of them — an escape code at the
-                    start of a line was enough for the surface to refuse the
-                    whole pane. */}
-                {`${String(t.n).padStart(wide)} ${t.isNote === true ? '✎' : ' '} ${t.role.slice(0, 11).padEnd(11)} ${sized(t.tokens).padStart(5)}  ${plain(t.says)}`.slice(0, room)}
-              </Button>
-            ))}
-          {held.isOn && upTo < tail.length && <Box height={tail.length - upTo} />}
-          {held.isOn && earlier > 0 && quiet(`… ${count(earlier, 'earlier turn')}: in the editor`)}
+          {isTop && task !== undefined && quiet(`${' '.repeat(wide)}   ${'task'.padEnd(11)} ${sized(task.tokens).padStart(5)}  ${plain(task.says)}`)}
+          {tail.slice(from, upTo).map(t => (
+            // A turn is a way in: pressed, the editor opens on the mirror
+            // with that turn at the top of the window.
+            <Button key={`turn-${t.n}`} plain dimColor={t.isNote !== true} onPress={() => edit($, { label: 'live context', path: held.path ?? '' }, `[[CTX_TURN ${t.n} `)}>
+              {/* A button's label may hold no control character, and a
+                  tool's output is full of them — an escape code at the
+                  start of a line was enough for the surface to refuse the
+                  whole pane. */}
+              {`${String(t.n).padStart(wide)} ${t.isNote === true ? '✎' : ' '} ${t.role.slice(0, 11).padEnd(11)} ${sized(t.tokens).padStart(5)}  ${plain(t.says)}`.slice(0, room)}
+            </Button>
+          ))}
+          {tail.length > upTo - from && quiet(`${from + 1}–${upTo} of ${tail.length} · the wheel scrolls`)}
+          {earlier > 0 && quiet(`… ${count(earlier, 'earlier turn')}: in the editor`)}
         </Box>
       )
     }
@@ -2041,10 +2233,14 @@ export const register: Register = on => {
     const cardCols = Math.max(20, (isWide ? across - RAIL - 3 : across) - 4)
     const rowsOf = (text: string) => text.split('\n').reduce((n, line) => n + Math.max(1, Math.ceil(line.length / cardCols)), 0)
     const above = isWide ? 4 : (isTerminal ? 2 : 1) + (used !== null ? 1 : 0) + 3 + (hasBrowser ? 1 : 0) + 4
+    // The rows a card has for what it shows, under its own title: the pane's
+    // rows less everything that is always there. Counted exactly, since a
+    // docked pane has few and each one left unused was a turn not shown.
+    const inner = Math.max(6, isWide ? e.props.scroll.bodyRows - 5 : e.props.scroll.bodyRows - above - (isTerminal && !isFull ? 1 : -1))
     const starts: number[] = []
     // The conversation is drawn above the layers, a row a turn: without it
     // the note said "100% viewed" a screen before the first layer.
-    const shownPart = held.isOn ? (st.view ?? 'turns') : 'layers'
+    const shownPart = st.view === 'sent' ? 'sent' : held.isOn ? (st.view ?? 'turns') : 'layers'
     const turnRows = held.isOn && shownPart === 'turns' ? 5 + (held.turns ?? []).length + (held.last !== undefined ? 2 : 0) + (held.limit !== undefined ? 2 : 0) : held.isOn ? 1 : 0
     let drawn = above + turnRows
     for (const f of shownPart === 'layers' ? files : []) {
@@ -2059,27 +2255,90 @@ export const register: Register = on => {
     // The layer the window is on: the one `e` edits.
     const inView = Math.max(0, starts.reduce((last, row, i) => (row <= offset + 2 ? i : last), files.length > 0 && offset === 0 ? files.length - 1 : 0))
 
-    const editorRows = Math.max(8, (isWide ? cardRows : e.props.scroll.bodyRows) - (isWide ? 8 : above + 7))
     // ── the card's parts: the conversation, its turns, the CLAUDE.md files
     // Everything was in one column: the turns, then every layer. With a
     // conversation of hundreds of turns the layers were a long way down, and
     // the conversation's own text was nowhere. Now each is a part, and the
     // card shows one.
     const isMirror = editing !== undefined && held.isOn && editing.path === held.path
-    const view: 'conversation' | 'turns' | 'layers' = isMirror ? 'conversation' : !held.isOn ? 'layers' : (st.view ?? 'turns')
-    const parts = (now: 'conversation' | 'turns' | 'layers') => (
+    // The editor has what the card has, less the rows around it: the parts
+    // (over the conversation and over a record), the way back, a line of
+    // keys, the buttons, and what a save said.
+    const editorRows = Math.max(6, inner - (isMirror || editing?.isRecord === true ? 4 : 3) - (editing?.note !== undefined ? 2 : 0))
+    const view: 'conversation' | 'turns' | 'layers' | 'sent' = isMirror ? 'conversation' : st.view === 'sent' ? 'sent' : !held.isOn ? 'layers' : (st.view ?? 'turns')
+    const partButton = (key: string, name: string, isNow: boolean, onPress: () => void) => (
+      <Button key={key} plain dimColor={!isNow} onPress={onPress}>
+        {isNow ? <Text bold>{name}</Text> : name}
+      </Button>
+    )
+    const parts = (now: 'conversation' | 'turns' | 'layers' | 'sent') => (
       <Box key="parts" flexDirection="row" columnGap={3}>
-        <Button key="part-conversation" plain dimColor={now !== 'conversation'} onPress={() => converse($)}>
-          {now === 'conversation' ? <Text bold>conversation</Text> : 'conversation'}
-        </Button>
-        <Button key="part-turns" plain dimColor={now !== 'turns'} onPress={() => part($, 'turns')}>
-          {now === 'turns' ? <Text bold>turns</Text> : 'turns'}
-        </Button>
-        <Button key="part-layers" plain dimColor={now !== 'layers'} onPress={() => part($, 'layers')}>
-          {now === 'layers' ? <Text bold>CLAUDE.md</Text> : 'CLAUDE.md'}
-        </Button>
+        {partButton('part-sent', 'request', now === 'sent', () => part($, 'sent'))}
+        {held.isOn && partButton('part-conversation', 'conversation', now === 'conversation', () => converse($))}
+        {held.isOn && partButton('part-turns', 'turns', now === 'turns', () => part($, 'turns'))}
+        {partButton('part-layers', 'CLAUDE.md', now === 'layers', () => part($, 'layers'))}
       </Box>
     )
+    // ── the request, as it was sent: every tool, every part of the system
+    // prompt, every message, in the order the model was given them.
+    const sentBody = () => {
+      const sent = sentNow
+      if (sent === undefined) return <Box flexDirection="column">{quiet('reading the last request…')}</Box>
+      if ('error' in sent) {
+        return (
+          <Box flexDirection="column">
+            <Text color="warning" wrap="wrap">
+              {sent.error}
+            </Text>
+            <Button key="sent-again" label="read again" plain dimColor onPress={() => readSent($)} />
+          </Box>
+        )
+      }
+      const total = sent.usage === null ? undefined : sent.usage.fresh + sent.usage.cacheRead + sent.usage.cacheWrite
+      const when = sent.at !== null ? new Date(sent.at).toTimeString().slice(0, 8) : ''
+      const wide = String(sent.items.length).length
+      const room = Math.max(20, (isWide ? across - RAIL - 3 : across) - 6)
+      const missing = sent.unresolved > 0 ? `${count(sent.unresolved, 'message')} the request names could not be found in the transcript, and ${sent.unresolved === 1 ? 'is' : 'are'} shown as missing.` : undefined
+      const over = 4 + (missing !== undefined ? fold(missing, room + 2).length : 0)
+      const fits = Math.max(4, inner - 2)
+      listMost = sent.items.length <= Math.max(3, fits - over) ? 0 : Math.max(1, sent.items.length + 1 - fits)
+      const at = Math.max(0, Math.min(listMost, st.at ?? 0))
+      const isTop = at === 0
+      const rowsNow = isTop ? Math.max(3, fits - over) : fits
+      const from = Math.max(0, at - 1)
+      const upTo = Math.min(sent.items.length, from + rowsNow)
+      return (
+        <Box flexDirection="column">
+          {isTop && (
+            <Box flexDirection="row" gap={1}>
+              <Box flexGrow={1} flexShrink={1}>
+                <Text wrap="truncate-end">
+                  <Text bold>request</Text>
+                  <Text dimColor>{`  as sent${when !== '' ? ` at ${when}` : ''}${sent.model !== null ? ` to ${sent.model}` : ''}`}</Text>
+                </Text>
+              </Box>
+              <Box flexShrink={0}>
+                <Button key="sent-again" label="read again" plain dimColor onPress={() => readSent($)} />
+              </Box>
+            </Box>
+          )}
+          {isTop && quiet(`${count(sent.count.tools, 'tool')}, ${count(sent.count.system, 'part')} of system prompt, ${count(sent.count.messages, 'message')}, in the order sent`)}
+          {isTop && quiet(total !== undefined && sent.usage !== null ? `${short(total)} tokens: ${short(sent.usage.cacheRead)} from the cache, ${short(sent.usage.cacheWrite + sent.usage.fresh)} read anew` : 'not answered yet: its size is not known')}
+          {isTop && quiet('◆ a cache mark · press an item to read it')}
+          {isTop && missing !== undefined && (
+            <Text color="warning" wrap="wrap">
+              {missing}
+            </Text>
+          )}
+          {sent.items.slice(from, upTo).map(item => (
+            <Button key={`sent-${item.n}`} plain dimColor={item.kind !== 'message'} onPress={() => seeSent($, item)}>
+              {`${String(item.n).padStart(wide)} ${item.isMark === true ? '◆' : ' '} ${(item.kind === 'message' ? item.label : item.kind).slice(0, 9).padEnd(9)} ${(item.tokens !== undefined ? short(item.tokens) : `${short(Math.round(item.chars / 4))}?`).padStart(5)}  ${plain(item.kind === 'tool' ? `${item.label}  ${item.says}` : item.holds !== undefined && item.says === '' ? item.holds : item.says)}`.slice(0, room)}
+            </Button>
+          ))}
+          {sent.items.length > upTo - from && quiet(`${from + 1}–${upTo} of ${sent.items.length} · the wheel scrolls`)}
+        </Box>
+      )
+    }
     // The mirror is written anew before each request: a text being read, with
     // nothing typed in it, is read again when it has moved on.
     if (isMirror && editing !== undefined && !dirty.has(editing.path) && (held.rev ?? 0) !== mirrorShown) {
@@ -2092,13 +2351,22 @@ export const register: Register = on => {
         <Box flexDirection="column">
           {/* The conversation's text is a part of the card, with the ways to
               the others over it; a layer being edited is under its name. */}
-          {isMirror ? (
-            parts('conversation')
-          ) : (
-            <Text bold wrap="truncate-end">
-              {editing.label}
-            </Text>
-          )}
+          {/* The way back, first and always: opened from a list, a text
+              had no way out of it but a vi command — "I cannot exit out to
+              see the request/conversation view". */}
+          {(isMirror || editing.isRecord === true) && parts(isMirror ? 'conversation' : 'sent')}
+          <Box flexDirection="row" gap={2}>
+            <Box flexShrink={0}>
+              <Button key="back" label="‹ back" plain onPress={() => part($, editing.isRecord === true ? 'sent' : isMirror ? (st.view === 'sent' || st.view === 'layers' ? st.view : 'turns') : 'layers')} />
+            </Box>
+            {!isMirror && (
+              <Box flexGrow={1} flexShrink={1}>
+                <Text bold wrap="truncate-end">
+                  {editing.label}
+                </Text>
+              </Box>
+            )}
+          </Box>
           {editing.isTooLong === true && !hasEditor ? (
             quiet(`${count(editing.text.split('\n').length, 'line')}: too long to edit in a field here`)
           ) : (
@@ -2119,6 +2387,7 @@ export const register: Register = on => {
                   ...(st.seek !== undefined ? { seek: st.seek } : {}),
                   left: escapes,
                   wheel: st.wheel ?? 0,
+                  ...(editing.isRecord === true ? { isReadOnly: true as const } : {}),
                   ...handed(editing),
                 }}
               />
@@ -2146,68 +2415,62 @@ export const register: Register = on => {
               Escape gives the keys back to the prompt, so Tab is the way out. */}
           {!hasEditor && editing.isTooLong !== true && quiet('tab leaves the field, for the buttons below')}
           {/* Docked, the surface gives an editor the keys on a click and on nothing else. */}
-          {hasEditor && !isWide && quiet('click in the text for the keys')}
-          {hasEditor && quiet('vi keys: i a o insert, jk back · dd yy p u · V lines · ]] [[ turn to turn · /find · :w :q :wq')}
+          {hasEditor &&
+            quiet(
+              editing.isRecord === true
+                ? `${isWide ? '' : 'click in the text for the keys · '}to read: j k, ]] [[, gg G, /find · :q`
+                : `${isWide ? '' : 'click in the text for the keys · '}vi: i a o, jk back · dd yy p u · V · ]] [[ · /find · :w :q`,
+            )}
           {/* No letter keys here: with the editor open, a letter is a letter. */}
           <Box flexDirection="row" gap={2}>
             {!hasEditor && <Button key="files" label="done" plain dimColor onPress={() => shut($)} />}
+            {editing.isRecord === true && <Button key="sent-prev" label="‹ the one before" plain dimColor onPress={() => stepSent($, editing.path, -1)} />}
+            {editing.isRecord === true && <Button key="sent-next" label="the next ›" plain dimColor onPress={() => stepSent($, editing.path, 1)} />}
             {editing.before !== undefined && <Button key="undo" label="undo the save" plain dimColor onPress={() => undo($, editing.path)} />}
             <Button key="open-file" label="open in your own editor ↗" plain dimColor onPress={() => openFile($, editing.path)} />
           </Box>
         </Box>
       ) : (
         <Box flexDirection="column">
-          {held.isOn && parts(view)}
+          {parts(view)}
+          {view === 'sent' && sentBody()}
           {/* The conversation, turn by turn: of all that Claude reads it is
               the part that moves while one watches. */}
           {held.isOn && view === 'turns' && liveBody()}
-          {view === 'layers' && files.length === 0 && quiet('no CLAUDE.md here')}
-          {/* The layers by name: a press brings one into the window. */}
-          {view === 'layers' && files.length > 1 && (
-            <Box key="layers" flexDirection="row" flexWrap="wrap" columnGap={3}>
-              {files.map((f, i) => (
-                <Button key={`file-${i}`} plain dimColor onPress={() => jump($, `layer-${i}`)}>
-                  {layerOf(f)}
-                </Button>
-              ))}
+          {/* The files Claude Code loads into every request, as it says
+              itself — an instruction file at each level, the memory it keeps,
+              an AGENTS.md — a line each, with where it comes from and what it
+              costs. Pressed, one is opened to be read and edited. They were
+              drawn whole, one under another, which is a long way to scroll
+              to see which files there are; and only the CLAUDE.md ones. */}
+          {view === 'layers' && (
+            <Box flexDirection="row" gap={1}>
+              <Text wrap="truncate-end">
+                <Text bold>CLAUDE.md</Text>
+                <Text dimColor>{'  the files loaded into every request · press one to read or edit it'}</Text>
+              </Text>
             </Box>
           )}
-          {(view === 'layers' ? files : []).map((f, i) => {
-            const held = all[f.path]
-            const text = textOf(f)
-            const size = sizeOf(f.path)
-            return (
-              <Box flexDirection="column">
-                {/* The way in sits beside the name, not at the row's far end:
-                    that corner is where the note of how far one has read is
-                    pinned, and the first version drew one over the other. */}
-                <Box key={`layer-${i}`} flexDirection="row" gap={2} marginTop={1}>
-                  <Box flexShrink={0}>
-                    <Text bold>{layerOf(f)}</Text>
-                    <Text dimColor>{`  ${f.label}${size !== undefined ? `  ${tokens(size)}` : ''}`}</Text>
-                  </Box>
-                  {held !== undefined && !(held.isProblem === true && held.text === '') && (
-                    <Box flexShrink={0}>
-                      <Button key={`edit-${i}`} label="edit" plain dimColor onPress={() => edit($, f)} {...(i === inView ? { hotkey: 'e' } : {})} />
-                    </Box>
-                  )}
+          {view === 'layers' && loadedFiles.length === 0 && quiet('no CLAUDE.md here')}
+          {view === 'layers' &&
+            loadedFiles.map((f, i) => {
+              const size = sizeOf(f.path)
+              return (
+                <Button key={`edit-${i}`} plain onPress={() => edit($, f)}>
+                  {plain(`${f.kind.slice(0, 8).padEnd(8)} ${(size !== undefined ? tokens(size) : '').padStart(5)}  ${f.label}`).slice(0, Math.max(20, (isWide ? across - RAIL - 3 : across) - 6))}
+                </Button>
+              )
+            })}
+          {view === 'layers' &&
+            loadedFiles.map(f => {
+              const doc = all[f.path]
+              return doc?.note !== undefined && doc.isRecord !== true ? (
+                <Box flexDirection="row" gap={2}>
+                  <Text color={doc.isProblem === true ? 'error' : undefined} dimColor={doc.isProblem !== true} wrap="truncate-end">{`${f.label}: ${doc.note}`}</Text>
+                  {doc.before !== undefined && <Button key={`undo-${loadedFiles.indexOf(f)}`} label="undo the save" plain dimColor onPress={() => undo($, f.path)} />}
                 </Box>
-                {held === undefined && quiet('reading…')}
-                {held !== undefined && held.isProblem === true && held.text === '' && <Text color="error">{held.note ?? 'This file could not be read.'}</Text>}
-                {held !== undefined && text === '' && held.isProblem !== true && quiet('This file is empty.')}
-                {held !== undefined && text !== '' && <table.Markdown key={`contents-${i}`} text={text.slice(0, SHOWN)} />}
-                {held !== undefined && text.length > SHOWN && quiet('… the rest is in the editor')}
-                {held !== undefined && held.note !== undefined && (text !== '' || held.before !== undefined) && (
-                  <Box flexDirection="row" gap={2}>
-                    <Text color={held.isProblem === true ? 'error' : undefined} dimColor={held.isProblem !== true}>
-                      {held.note}
-                    </Text>
-                    {held.before !== undefined && <Button key={`undo-${i}`} label="undo the save" plain dimColor onPress={() => undo($, f.path)} />}
-                  </Box>
-                )}
-              </Box>
-            )
-          })}
+              ) : null
+            })}
           {/* What else is in Claude's context besides these files: the parts
               of the window, as /context names them. */}
           {view === 'layers' && used !== null && used.parts !== undefined && used.parts.length > 0 && (
@@ -2376,7 +2639,7 @@ export const register: Register = on => {
             <Text bold>{NAMES[stage]}</Text>
           </Box>
           <Box flexGrow={1}>{quiet(ABOUT[stage])}</Box>
-          {stage === 'context' && editing === undefined && files.length > 0 && offset === 0 && shownPart === 'layers' && (
+          {false && (
             <Box flexShrink={0}>
               <Text dimColor>{progress}</Text>
             </Box>
@@ -2395,7 +2658,7 @@ export const register: Register = on => {
     // pane is scrolled, the stages are drawn again where the window now
     // starts, over a blank ground, and their place in the flow is kept empty.
     const isPinned = offset > 0 && shown !== null && editing === undefined
-    const note = shown === 'context' && editing === undefined && files.length > 0 && offset > 0 && shownPart === 'layers'
+    const note = false
 
     // ── the whole window: laid out for the window
     if (isWide) {

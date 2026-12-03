@@ -32,6 +32,12 @@ function host(on: On, project: object = {}) {
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.close', () => ({ value: undefined }))
   on('ui.status', () => ({ value: undefined }))
+  // The pane's own window, moved by the person's wheel: where a move gets as far as the engine, a test sees it.
+  const scrolled: number[] = []
+  on('ui.scroll', (_, e) => {
+    if (e.origin.kind === 'person') scrolled.push(e.by)
+    return {}
+  })
   // What is said on screen as it happens.
   const toasts: string[] = []
   on('ui.toast', (_, e) => {
@@ -64,8 +70,16 @@ function host(on: On, project: object = {}) {
     written.push(e.path)
     return { value: { isSet: true, version: 1 } }
   })
+  // The last request, as the engine reads it out of the transcript: here, what a test says it was.
+  const request: { manifest?: unknown } = {}
+  on('session.info', () => ({ value: { transcriptPath: '/home/someone/.claude/projects/repo/s1.jsonl' } as never }))
   on('process.run', (_, e) => {
     ran.push(e.argv)
+    if (e.argv.includes('request')) {
+      const out = request.manifest === undefined ? JSON.stringify({ error: 'this transcript does not record its requests' }) : JSON.stringify(request.manifest)
+      if (request.manifest !== undefined) disk.set('/home/someone/.claude/hstack/live/s1/request/manifest.json', out)
+      return { value: { exitCode: request.manifest === undefined ? 1 : 0, stdout: out, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
     const stdout = e.argv.includes('project') ? JSON.stringify({ instructions: [], checks: ['lint'], journeys: [], context: project }) : e.argv.includes('live') && !e.argv.includes('--off') ? `${MIRROR}\n` : e.argv.includes('journeys') ? 'null' : e.argv.includes('keep') ? '/backups/copy' : ''
     return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
@@ -90,7 +104,7 @@ function host(on: On, project: object = {}) {
     return isOutside || /\brm\b/.test(input.command ?? '') ? { decision: 'ask' as const, reason: 'outside the project' } : { decision: 'allow' as const }
   })
   const clock = mock.clock(on)
-  return { transcript, disk, written, ran, compactions, usage, auto, toasts, reported, settle: () => clock.settle(), mirror: () => disk.get(MIRROR) ?? '', status: () => disk.get(MIRROR.replace('LIVE_CTX_MAIN.txt', 'STATUS.txt')) ?? '' }
+  return { transcript, disk, written, ran, compactions, usage, auto, toasts, reported, request, scrolled, settle: () => clock.settle(), mirror: () => disk.get(MIRROR) ?? '', status: () => disk.get(MIRROR.replace('LIVE_CTX_MAIN.txt', 'STATUS.txt')) ?? '' }
 }
 
 const COMMAND = { command: 'hstack', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 } } as const
@@ -714,16 +728,23 @@ test('the card lists the whole conversation, newest first, and a turn pressed op
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   if ((await ui.findAll({ type: 'Text', text: 'live context' })).length === 0) await ui.press({ key: 'stage-context' })
   const rows = (await ui.findAll({ type: 'Button' })).filter(b => /^turn-\d+$/.test(b.key ?? ''))
-  // Every turn is there — none behind "… earlier turns" — and the newest leads.
-  expect(rows.length).toBe(46)
+  // The newest leads, and none is behind "… earlier turns": the list is the
+  // card's own window on all of them, as many rows as fit, and says where it is.
+  expect(rows.length).toBeLessThan(46)
   expect(rows[0]?.text.replace(/\s+/g, ' ')).toContain('✗ lint failed in 2 files')
   // eslint-disable-next-line no-control-regex
   expect(rows.every(b => !/[\u0000-\u001f\u007f-\u009f]/.test(b.text))).toBe(true)
-  rows.splice(0, 2)
-  expect(rows.map(b => Number((b.key ?? '').slice(5))).slice(0, 3)).toEqual([44, 43, 42])
-  expect(rows.at(-1)?.key).toBe('turn-1')
+  expect(rows.map(b => Number((b.key ?? '').slice(5))).slice(0, 5)).toEqual([46, 45, 44, 43, 42])
   expect((await ui.findAll({ type: 'Text' })).some(t => /earlier turn/.test(t.text))).toBe(false)
   expect((await ui.findAll({ type: 'Text' })).some(t => /^46 turns, .* · press a turn to edit$/.test(t.text))).toBe(true)
+  expect((await ui.findAll({ type: 'Text' })).some(t => t.text === `1–${rows.length} of 46 · the wheel scrolls`)).toBe(true)
+  // The wheel takes it to the first turn, and back.
+  const wheel = (by: number) => $.ui.scroll({ component: 'Pane', requestId: 'hstack', offset: 0, by, bodyRows: 60, contentRows: 60, origin: { kind: 'person' } } as never)
+  expect(await wheel(100)).toEqual({})
+  await seen.settle()
+  expect((await ui.findAll({ type: 'Button' })).filter(b => /^turn-\d+$/.test(b.key ?? '')).at(-1)?.key).toBe('turn-1')
+  await wheel(-100)
+  await seen.settle()
 
   // Pressed, a turn is the place the editor opens at: the mirror, with that
   // turn's header named for the editor to put at the top of its window.
@@ -735,10 +756,18 @@ test('the card lists the whole conversation, newest first, and a turn pressed op
   expect(props?.path).toBe(MIRROR)
   expect(props?.seek).toBe('[[CTX_TURN 30 ')
   expect(props?.text?.includes('\n[[CTX_TURN 30 role=user]]\nand then 12')).toBe(true)
+  // And there is a way back out of it, first on the card, with the other
+  // parts over it: opened from a list, a text had none but a vi command.
+  const keys_ = async () => (await ui.findAll({ type: 'Button' })).map(b => b.key ?? '')
+  expect((await keys_()).filter(k => k === 'back' || k.startsWith('part-'))).toEqual(['part-sent', 'part-conversation', 'part-turns', 'part-layers', 'back'])
+  await ui.press({ key: 'back' })
+  await seen.settle()
+  expect(await ui.find({ key: 'editor' })).toBeUndefined()
+  expect((await keys_()).some(k => k.startsWith('turn-'))).toBe(true)
   await ui.unmount()
 })
 
-test('a conversation of any length is listed: drawn near what is on screen, with room kept for the rest, and the stages stay where they are as it scrolls', async ($, on) => {
+test('a conversation of any length is listed, and the card scrolls it itself: the stages do not move', async ($, on) => {
   const seen = host(on)
   await begin($, seen)
   for (let i = 0; i < 300; i++) {
@@ -746,41 +775,60 @@ test('a conversation of any length is listed: drawn near what is on screen, with
     seen.transcript.push({ handle: `y${i}u`, role: 'user', text: `and then ${i}`, toolUses: [] } as never)
   }
   await step($)
-  const at = (offset: number) => ({ ...PANE, props: { ...PANE.props, scroll: { offset, bodyRows: 40 } }, surface: 'terminal' as const })
-  const turnsIn = async (ui: { findAll: (q: { type: 'Button' }) => Promise<{ key?: string }[]> }) => (await ui.findAll({ type: 'Button' })).filter(b => /^turn-\d+$/.test(b.key ?? '')).map(b => Number((b.key ?? '').slice(5)))
+  const ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, scroll: { offset: 0, bodyRows: 40 } }, surface: 'terminal' })
+  const turnsIn = async () => (await ui.findAll({ type: 'Button' })).filter(b => /^turn-\d+$/.test(b.key ?? '')).map(b => Number((b.key ?? '').slice(5)))
+  const stages_ = async () => (await ui.findAll({ type: 'Button' })).filter(b => /^stage-/.test(b.key ?? '')).map(b => b.key)
+  // The wheel, over the pane. The card moves its list by it; the pane's own
+  // window is not moved, so nothing else in it is: the stages stay where
+  // they are without being drawn again — scrolled by the pane they went
+  // with it and were put back a frame late, which was seen as a flicker.
+  const wheel = (by: number) => $.ui.scroll({ component: 'Pane', requestId: 'hstack', offset: 0, by, bodyRows: 40, contentRows: 40, origin: { kind: 'person' } } as never)
 
-  // At the top: the newest turns, and not all six hundred of them drawn.
-  const top = await $.ui.mount(at(0))
-  await top.press({ key: 'stage-context' })
-  const first = await turnsIn(top)
+  // At the top: the newest turns, as many as fit — not all six hundred drawn.
+  await ui.press({ key: 'stage-context' })
+  const first = await turnsIn()
   expect(first[0]).toBe(604)
-  expect(first.length).toBeLessThan(200)
+  expect(first.length).toBeLessThan(40)
   // Nothing is cut off: no "… earlier turns", only what is yet to be scrolled to.
-  expect((await top.findAll({ type: 'Text' })).some(t => /earlier turn/.test(t.text))).toBe(false)
-  expect((await top.findAll({ type: 'Text' })).some(t => /^604 turns, /.test(t.text))).toBe(true)
-  // Not scrolled, the stages are where they always are, drawn once.
-  expect(await top.find({ key: 'pinned' })).toBeUndefined()
-  await top.unmount()
+  expect((await ui.findAll({ type: 'Text' })).some(t => /earlier turn/.test(t.text))).toBe(false)
+  expect((await ui.findAll({ type: 'Text' })).some(t => /^604 turns, /.test(t.text))).toBe(true)
+  expect((await ui.findAll({ type: 'Text' })).some(t => t.text === `1–${first.length} of 604 · the wheel scrolls`)).toBe(true)
+  expect((await ui.findAll({ type: 'Text', text: 'live context' })).length).toBeGreaterThan(0)
 
-  // Scrolled to the far end: the oldest turns are the ones drawn…
-  const end = await $.ui.mount(at(590))
-  const last = await turnsIn(end)
+  // The first notch gives the list the rows that what is said of it stood in; each one after is a turn.
+  await wheel(1)
+  await seen.settle()
+  expect((await turnsIn())[0]).toBe(604)
+  expect((await turnsIn()).length).toBeGreaterThan(first.length)
+  expect((await ui.findAll({ type: 'Text', text: 'live context' })).length).toBe(0)
+  await wheel(2)
+  await seen.settle()
+  expect((await turnsIn())[0]).toBe(602)
+  const full = (await turnsIn()).length
+  // To the far end, and past it: the oldest turns, and no further.
+  await wheel(5000)
+  await seen.settle()
+  const last = await turnsIn()
   expect(last.at(-1)).toBe(1)
-  expect(last[0]).toBeLessThan(200)
-  expect(last.length).toBeLessThan(200)
-  // …and the stages are drawn where the window now starts, still to be pressed.
-  const pinned = await end.find({ key: 'pinned' })
-  expect(pinned).toBeDefined()
-  expect((await end.findAll({ type: 'Button' })).filter(b => /^stage-/.test(b.key ?? '')).map(b => b.key)).toEqual(['stage-context', 'stage-checks', 'stage-verify'])
-  await end.unmount()
-
-  // Somewhere in the middle, the turns there.
-  const mid = await $.ui.mount(at(300))
-  const middle = await turnsIn(mid)
-  expect(middle).toContain(310)
+  expect(last.length).toBe(full)
+  // Somewhere in the middle.
+  await wheel(-300)
+  await seen.settle()
+  const middle = await turnsIn()
+  // Three hundred rows back from the end: the turn that leads is that many, and a screen, from the first.
+  expect(middle[0]).toBe(300 + full)
   expect(middle).not.toContain(604)
   expect(middle).not.toContain(1)
-  await mid.unmount()
+  // Back to the top, and not above it.
+  await wheel(-5000)
+  await seen.settle()
+  expect((await turnsIn())[0]).toBe(604)
+
+  // Through all of that the pane's own window was never moved, and the stages were drawn once, where they are.
+  expect(seen.scrolled).toEqual([])
+  expect(await stages_()).toEqual(['stage-context', 'stage-checks', 'stage-verify'])
+  expect(await ui.find({ key: 'pinned' })).toBeUndefined()
+  await ui.unmount()
 })
 
 test('what an edit costs is said: before it takes hold, how much will be read again; after, what the next response read from the cache and what anew', async ($, on) => {
@@ -852,7 +900,7 @@ test('the card has parts — the conversation\'s own text, its turns, the CLAUDE
   const has = async (text: string) => (await ui.findAll({ type: 'Text' })).some(t => t.text.includes(text))
 
   // The turns are what it opens on, with the ways to the other parts over them.
-  expect((await keysOf()).filter(k => k.startsWith('part-'))).toEqual(['part-conversation', 'part-turns', 'part-layers'])
+  expect((await keysOf()).filter(k => k.startsWith('part-'))).toEqual(['part-sent', 'part-conversation', 'part-turns', 'part-layers'])
   expect((await keysOf()).some(k => k.startsWith('turn-'))).toBe(true)
   expect(await ui.find({ key: 'editor' })).toBeUndefined()
 
@@ -892,7 +940,7 @@ test('the card has parts — the conversation\'s own text, its turns, the CLAUDE
   // All of it is there: the last line of four thousand, at the end.
   await type_('G')
   expect((await rows()).some(r => r === 'log line 3999: nothing happened here')).toBe(true)
-  expect((await keysOf()).filter(k => k.startsWith('part-'))).toEqual(['part-conversation', 'part-turns', 'part-layers'])
+  expect((await keysOf()).filter(k => k.startsWith('part-'))).toEqual(['part-sent', 'part-conversation', 'part-turns', 'part-layers'])
 
   // The wheel over it is the editor's: its window moves, not the pane's.
   const wheel = { component: 'Pane', requestId: 'hstack', offset: -30, by: -30, bodyRows: 60, contentRows: 60, origin: { kind: 'person' } } as never
@@ -945,4 +993,240 @@ test('the card has parts — the conversation\'s own text, its turns, the CLAUDE
   await cross()
   expect((await keysOf()).some(k => k.startsWith('turn-'))).toBe(true)
   await ui.unmount()
+})
+
+test('the request as it was sent: every tool, part of the system prompt and message in order, each read as it went, one after another', async ($, on) => {
+  const seen = host(on)
+  await begin($, seen)
+  const dir = '/home/someone/.claude/hstack/live/s1/request'
+  const item = (n: number, kind: string, label: string, says: string, text: string, more: object = {}) => {
+    const file = `${dir}/${String(n).padStart(4, '0')}-${kind}.txt`
+    seen.disk.set(file, text)
+    return { n, kind, label, chars: text.length, says, file, tokens: text.length * 10, ...more }
+  }
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  if ((await ui.findAll({ type: 'Text', text: 'live context' })).length === 0) await ui.press({ key: 'stage-context' })
+  const lines = async () => (await ui.findAll({ type: 'Text' })).map(t => t.text)
+  const rows = async () => (await ui.findAll({ type: 'Button' })).filter(b => /^sent-\d+$/.test(b.key ?? '')).map(b => b.text.replace(/\s+/g, ' ').trim())
+
+  // A transcript that does not record its requests: said, and nothing guessed.
+  await ui.press({ key: 'part-sent' })
+  await seen.settle()
+  await ui.redraw()
+  expect(seen.ran.at(-1)?.slice(2)).toEqual(['request', '--transcript', '/home/someone/.claude/projects/repo/s1.jsonl', '--session', 's1'])
+  expect(await lines()).toContain('this transcript does not record its requests')
+
+  // One that does: the request, in the order the model was given it.
+  seen.request.manifest = {
+    at: '2026-12-03T12:28:00.000Z', model: 'claude-fable-5-2', usage: { fresh: 4, cacheRead: 601_000, cacheWrite: 13_400 }, unresolved: 0,
+    count: { tools: 2, system: 2, messages: 4 },
+    items: [
+      item(1, 'tool', 'Bash', 'Executes a bash command and returns its output.', 'Bash\n\nExecutes a bash command and returns its output.\n\n{}'),
+      item(2, 'tool', 'Read', 'Reads a file from the local filesystem.', 'Read\n\nReads a file from the local filesystem.\n\n{}'),
+      item(3, 'system', 'system 1', "You are Claude Code, Anthropic's official CLI for Claude.", "You are Claude Code, Anthropic's official CLI for Claude."),
+      item(4, 'system', 'system 2', 'You are an agent working with the user toward their goals.', 'You are an agent working with the user toward their goals.', { isMark: true }),
+      item(5, 'message', 'user', '<system-reminder>', '[[block 1 of 2]]\n<system-reminder>\nContents of /repo/CLAUDE.md: Use pnpm.\n</system-reminder>\n\n[[block 2 of 2]]\nWhy does the importer drop rows?'),
+      item(6, 'message', 'assistant', 'Bash {"command":"grep -rn quote src/"}', '[[block 1 of 1]]\ntool_use Bash toolu_1\n{\n  "command": "grep -rn quote src/"\n}', { holds: 'tool_use' }),
+      item(7, 'message', 'user', 'src/parser.py:142: split(",")', '[[block 1 of 1]]\ntool_result toolu_1\nsrc/parser.py:142: split(",")', { holds: 'tool_result' }),
+      item(8, 'message', 'user', 'and now?', 'and now?', { isMark: true }),
+    ],
+  }
+  await ui.press({ key: 'sent-again' })
+  await seen.settle()
+  await ui.redraw()
+  expect(await lines()).toContain('2 tools, 2 parts of system prompt, 4 messages, in the order sent')
+  expect(await lines()).toContain('614k tokens: 601k from the cache, 13k read anew')
+  expect(await rows()).toEqual([
+    '1 tool 570 Bash Executes a bash command and returns its output.',
+    '2 tool 490 Read Reads a file from the local filesystem.',
+    // Cut at the card's edge, as every row is.
+    "3 system 570 You are Claude Code, Anthropic's official CLI for Cla",
+    '4 ◆ system 580 You are an agent working with the user toward their g',
+    '5 user 1.4k <system-reminder>',
+    '6 assistant 770 Bash {"command":"grep -rn quote src/"}',
+    '7 user 660 src/parser.py:142: split(",")',
+    '8 ◆ user 80 and now?',
+  ])
+
+  // An item pressed is read as it went — here the message Claude Code makes
+  // itself, with the instruction file in it — and the next is a press away.
+  await ui.press({ key: 'sent-5' })
+  await seen.settle()
+  const shown = async () => (await (ui as unknown as { findAll: (q: { type: 'Text'; in: string }) => Promise<{ text: string }[]> }).findAll({ type: 'Text', in: 'editor' })).map(t => t.text)
+  expect(await lines()).toContain('sent 5 · user')
+  expect((await shown())[0]).toBe('[[block 1 of 2]]')
+  expect(await shown()).toContain('<system-reminder>')
+  expect(await shown()).toContain('Contents of /repo/CLAUDE.md: Use pnpm.')
+  await ui.press({ key: 'sent-next' })
+  await seen.settle()
+  expect(await lines()).toContain('sent 6 · assistant')
+  expect(await shown()).toContain('tool_use Bash toolu_1')
+  await ui.press({ key: 'sent-prev' })
+  await ui.press({ key: 'sent-prev' })
+  await seen.settle()
+  expect(await lines()).toContain('sent 4 · system 2')
+
+  // Back is a press: the list again, where the request is.
+  await ui.press({ key: 'back' })
+  await seen.settle()
+  expect(await ui.find({ key: 'editor' })).toBeUndefined()
+  expect((await rows()).length).toBe(8)
+  await ui.press({ key: 'sent-4' })
+  await seen.settle()
+
+  // It is a record, and only read: a key that would change it does not, and
+  // says why — so there is never something unsaved in it to be stuck on.
+  const before = seen.written.length
+  for (const key of ['d', 'd', 'i', 'x']) await ui.key({ key })
+  await seen.settle()
+  expect(await shown()).toContain('You are an agent working with the user toward their goals.')
+  expect((await shown()).some(t => t.includes('a record of what was sent: it is read here'))).toBe(true)
+  expect((await shown()).some(t => t.includes('not saved'))).toBe(false)
+  for (const key of [':', 'w', 'q']) await ui.key({ key })
+  await ui.key({ key: 'return' })
+  await seen.settle()
+  expect(seen.written.length).toBe(before)
+  expect(await ui.find({ key: 'editor' })).toBeUndefined()
+  expect((await rows()).length).toBe(8)
+  await ui.unmount()
+})
+
+const DIR = MIRROR.replace('/LIVE_CTX_MAIN.txt', '')
+/** The engine after an edit became the conversation: the task, the note, and the messages kept, under new handles. */
+function edited(seen: ReturnType<typeof host>, noteText: string) {
+  seen.transcript.splice(0, seen.transcript.length, user('Why does the importer drop rows?', 'n1'), user(`[context note]\n${noteText}`, 'n2'), says('parser.py:142 splits on commas inside quotes.', 'n3'), user('Fix it.', 'n4'), says('Fixed: csv.reader handles the quotes.', 'n5'))
+}
+/** One edit by Claude, made and handed over: the search and its output become a note. */
+async function oneEdit($: Engine, seen: ReturnType<typeof host>) {
+  seen.disk.set(MIRROR, collapse(seen.mirror(), 1, 2, 'grep done: parser.py:142 splits on commas inside quotes.'))
+  await $.tool.call({ tool: 'Bash', command: "hstack ctx collapse 1-2 <<'NOTE'\ngrep done\nNOTE" })
+  seen.transcript.push(says('Fixed: csv.reader handles the quotes.', 'h6'))
+  await $.turn.complete(END)
+  await seen.settle()
+  edited(seen, 'grep done: parser.py:142 splits on commas inside quotes.')
+  await step($)
+}
+
+test('an edit that becomes the conversation leaves a version behind: what it took away, whole, beside the mirror and not in the context', async ($, on) => {
+  const seen = host(on)
+  await begin($, seen)
+  expect(seen.disk.has(`${DIR}/VERSION-01.json`)).toBe(false)
+  await oneEdit($, seen)
+
+  const version = JSON.parse(seen.disk.get(`${DIR}/VERSION-01.json`) ?? '{}')
+  expect(version).toMatchObject({ n: 1, by: 'claude', after: [0, -1, 3, 4, 5] })
+  // The call and its output, each with the engine's handle and enough to build it again.
+  expect(version.before.map((m: { handle?: string } | null) => m?.handle ?? null)).toEqual([null, 'h2', 'h3', null, null, null])
+  expect(version.before[1].toolUses).toEqual([{ tool_use_id: 't1', tool: 'Bash', input: { command: 'grep -rn quote src/' } }])
+  expect(version.before[2].toolResults[0].text).toBe(LINES)
+  // Listed for `hstack ctx versions`, and in the card with a way to take it back.
+  expect(seen.disk.get(`${DIR}/VERSIONS.txt`)).toMatch(/^→ edit {3}1 {2}\d\d:\d\d {2}by Claude {2}~[\d.]+k → ~\d+ tokens {2}2 messages to bring back\n\n`hstack ctx undo` takes back the newest/)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  if ((await ui.findAll({ type: 'Text', text: 'live context' })).length === 0) await ui.press({ key: 'stage-context' })
+  expect((await ui.findAll({ type: 'Text' })).some(t => t.text === '1 edit can be undone')).toBe(true)
+  expect((await ui.find({ key: 'undo-edit' }))?.text).toBe('undo the last edit')
+  await ui.unmount()
+  // Claude is told the command, in the instructions that never change.
+  expect((await $.prompt.compose(COMPOSE)).sections.find(s => s.id === 'hstack:context')?.text).toContain('`hstack ctx undo` takes your last edit back, `hstack ctx undo 2` the last two')
+})
+
+test("Claude's `hstack ctx undo` is set as its command returns and done as the turn ends: the messages are back, and the version is spent", async ($, on) => {
+  const seen = host(on)
+  await begin($, seen)
+  await oneEdit($, seen)
+  expect(turns(seen.mirror())).toEqual(['1 user', '2 assistant', '3 user', '4 assistant'])
+
+  const ran = await $.tool.call({ tool: 'Bash', command: 'hstack ctx undo' })
+  expect(ran.context?.at(-1)).toMatch(/^\[hstack: your last edit will be undone when this turn ends: 2 messages come back as they were \(~[\d.]+k tokens\), in their places, and what you wrote in their place goes\. Until then the mirror shows the context as it still is; an edit of it now would be made over that, and would call the undo off\.\]$/)
+  expect(seen.disk.get(`${DIR}/VERSIONS.txt`)).toContain('An undo of the newest is waiting for the turn to end.')
+  expect((await card($)).some(t => t === 'undo of the last edit waits for the turn to end')).toBe(true)
+  // Asked for twice, it is one undo.
+  await $.tool.call({ tool: 'Bash', command: 'hstack ctx undo' })
+  expect(seen.compactions).toEqual([])
+
+  await $.turn.complete(END)
+  await seen.settle()
+  // Core's summarizer was never reached: the hand-over was answered with the messages.
+  expect(seen.compactions).toEqual([])
+  expect(seen.toasts.at(-1)).toBe('The last edit of the context is undone: 2 messages are back')
+  const after = await card($)
+  expect(after.some(t => /^Claude undid the last edit at \d\d:\d\d: 2 messages came back as they were, ~\d+ → ~[\d.]+k tokens\.$/.test(t))).toBe(true)
+  expect(after.some(t => t.includes('can be undone'))).toBe(false)
+  expect(seen.disk.get(`${DIR}/VERSIONS.txt`)).toMatch(/^no edit of the context can be undone/)
+  // With nothing kept, asking again says so and sets nothing.
+  expect((await $.tool.call({ tool: 'Bash', command: 'hstack ctx undo' })).context?.at(-1)).toBe('[hstack: nothing to undo: no edit that became the conversation is kept: none was made, or the conversation was summarized or cleared since.]')
+})
+
+test('an edit still waiting is undone by letting go of it: nothing is handed to the engine', async ($, on) => {
+  const seen = host(on)
+  await begin($, seen)
+  const before = seen.mirror()
+  seen.disk.set(MIRROR, collapse(before, 1, 2, 'grep done'))
+  await $.tool.call({ tool: 'Bash', command: "hstack ctx collapse 1-2 <<'NOTE'\ngrep done\nNOTE" })
+  expect(turns(seen.mirror())).toEqual(['1 user', '2 assistant', '3 user'])
+
+  const ran = await $.tool.call({ tool: 'Bash', command: 'hstack ctx undo' })
+  expect(ran.context?.at(-1)).toBe('[hstack: the edit that was waiting is dropped — it had not become your context, which stays as it is.]')
+  // The mirror is the conversation again, as it is.
+  expect(seen.mirror()).toBe(before)
+  expect((await card($)).some(t => /^The edit of \d\d:\d\d was taken back before it became the conversation\.$/.test(t))).toBe(true)
+  await $.turn.complete(END)
+  await seen.settle()
+  expect(seen.disk.has(`${DIR}/VERSION-01.json`)).toBe(false)
+  expect((await card($)).some(t => t.includes('1 applied'))).toBe(false)
+})
+
+test('the person undoes too, in the card or by /hstack context undo — and can think again before the turn ends', async ($, on) => {
+  const seen = host(on)
+  await begin($, seen)
+  await oneEdit($, seen)
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  if ((await ui.findAll({ type: 'Text', text: 'live context' })).length === 0) await ui.press({ key: 'stage-context' })
+  await ui.press({ key: 'undo-edit' })
+  await seen.settle()
+  expect(seen.toasts.at(-1)).toMatch(/^The last edit will be undone when the next turn ends: 2 messages \(~[\d.]+k tokens\) come back as they were\.$/)
+  await ui.unmount()
+  const waiting = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await waiting.find({ key: 'undo-keep' }))?.text).toBe('keep the edit')
+  // Thought better of: the edit stays.
+  await waiting.press({ key: 'undo-keep' })
+  await seen.settle()
+  await waiting.unmount()
+  expect((await card($)).some(t => t === '1 edit can be undone')).toBe(true)
+
+  // By command, and for more than there are: what there is.
+  expect((await $.command.run({ ...COMMAND, args: 'context undo 3' })).text).toMatch(/^The last edit will be undone when the next turn ends: 2 messages \(~[\d.]+k tokens\) come back as they were\. Only 1 is kept\.$/)
+  await $.turn.complete(END)
+  await seen.settle()
+  expect((await card($)).some(t => /^You undid the last edit at \d\d:\d\d: 2 messages came back as they were/.test(t))).toBe(true)
+  expect((await $.command.run({ ...COMMAND, args: 'context undo' })).text).toBe('Nothing to undo: no edit that became the conversation is kept: none was made, or the conversation was summarized or cleared since.')
+})
+
+test('an undo is refused where what comes back would not fit, called off by a new edit, and gone once the engine summarizes', async ($, on) => {
+  const seen = host(on)
+  await begin($, seen)
+  await oneEdit($, seen)
+
+  // The window is nearly full: bringing the output back would have it summarized at once.
+  seen.usage.tokens = 199_500
+  await $.turn.start({ text: 'next', turnId: 't2' } as never)
+  await seen.settle()
+  expect((await $.tool.call({ tool: 'Bash', command: 'hstack ctx undo' })).context?.some(t => /^\[hstack: nothing to undo: it would not fit: ~[\d.]+k tokens would come back, and ~\d+ are free\.\]$/.test(t))).toBe(true)
+  seen.usage.tokens = 40_000
+  await $.turn.start({ text: 'next', turnId: 't3' } as never)
+  await seen.settle()
+
+  // Set, and then Claude edits the context as it is: the edit is the later word.
+  await $.tool.call({ tool: 'Bash', command: 'hstack ctx undo' })
+  seen.disk.set(MIRROR, collapse(seen.mirror(), 2, 2, 'the cause is known'))
+  const ran = await $.tool.call({ tool: 'Bash', command: "hstack ctx collapse 2 <<'NOTE'\nthe cause is known\nNOTE" })
+  expect(ran.context?.some(t => t.includes('the undo that was waiting is called off: this edit is made over the context as it is'))).toBe(true)
+  expect((await card($)).some(t => t === 'an edit is waiting · 1 edit can be undone')).toBe(true)
+  await $.tool.call({ tool: 'Bash', command: 'hstack ctx undo' })
+
+  // The engine summarizes the conversation itself: there is nothing left to put the messages back into.
+  await $.session.compact({ trigger: 'auto', messages: seen.transcript } as never)
+  expect(seen.disk.get(`${DIR}/VERSIONS.txt`)).toMatch(/^no edit of the context can be undone/)
+  expect((await card($)).some(t => t.includes('can be undone'))).toBe(false)
 })

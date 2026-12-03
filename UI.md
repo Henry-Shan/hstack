@@ -292,6 +292,18 @@ hstack                                           verified
   text far longer than the card. A text being read is read again when the
   conversation moves on, and its place kept; a text with something typed in
   it is left alone, and is not left for another part unasked.
+- **A list is scrolled by the card, not by the pane.** Pinning the stages
+  over a pane that scrolls put them back a frame after each move: "as I
+  scroll on the right, the left side flickers and jumps". For the two long
+  lists — the turns, the request's items — the wheel is now the card's: it
+  shows as many rows as fit, from the row the wheel has got to, and says
+  where that is ("16–26 of 66"). The pane's own window does not move, so
+  nothing else in it does. The CLAUDE.md files, which are drawn as
+  documents of no known height, are still scrolled by the pane, with the
+  stages pinned over them.
+- **Every opened text has a way back.** A turn or an item of the request,
+  pressed, opened an editor with no way out of it but a vi command. `‹
+  back` is now the first thing on it, with the card's parts over it.
 - **The stages stay; the card scrolls.** A pane scrolls as one thing, so
   the three stages went out of sight with the first screen of a long card.
   Once the pane is scrolled they are drawn again where its window starts,

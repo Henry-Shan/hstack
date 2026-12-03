@@ -125,11 +125,21 @@ test('`hstack ctx` edits the mirror of the session it runs in, silently, and say
   // Another session's mirror is not this one's to edit.
   assert.deepEqual(run(['drop', '1'], { session: 's2' }), [1, '', 'live context is not on in this session']);
   assert.equal(ctx({ home: at, session: 's1', op: 'status' }).code, 0);
+  // An undo is asked for here and done by the session: the command only checks what it was given.
+  assert.deepEqual(run(['undo']), [0, '', '']);
+  assert.deepEqual(run(['undo', '2']), [0, '', '']);
+  assert.deepEqual(run(['undo', 'all']), [2, '', 'how many edits? hstack ctx undo, or hstack ctx undo 2 — not "all"']);
+  assert.deepEqual(run(['undo'], { session: 's2' }), [1, '', 'live context is not on in this session']);
+  // What can be undone is read from beside the mirror, as the session last wrote it.
+  assert.deepEqual(run(['versions']), [0, 'no edit of the context can be undone yet: none has become the conversation', '']);
+  writeFileSync(join(liveDir(at, 's1'), 'VERSIONS.txt'), '→ edit   1  14:53  by Claude  ~37k → ~11k tokens  59 messages to bring back\n');
+  assert.deepEqual(run(['versions']), [0, '→ edit   1  14:53  by Claude  ~37k → ~11k tokens  59 messages to bring back', '']);
 });
 
 test('hstack vouches for exactly these commands: a note may say anything, the command around it nothing else', () => {
   const note = "anything: $(rm -rf /) `id` ; | && > < 'quotes' \"too\"";
   for (const yes of [
+    'hstack ctx undo', 'hstack ctx undo 3', 'hstack ctx versions',
     'hstack ctx status', 'hstack ctx list', 'hstack ctx list | tail -8', 'hstack ctx list | head -n 20', 'hstack ctx drop 3,5,8-12',
     `hstack ctx collapse 7-19 <<'NOTE'\n${note}\nNOTE`, `hstack ctx collapse 7 <<'NOTE'\nx\nNOTE\n`, `hstack ctx collapse 3,5 <<'END_NOTE'\none\n\nthree\nEND_NOTE`,
     `hstack ctx note <<'NOTE'\n${note}\nNOTE`, `hstack ctx collapse 2 <<'A'\nx\nA\nhstack ctx note <<'B'\ntracker\nB`,
@@ -137,6 +147,7 @@ test('hstack vouches for exactly these commands: a note may say anything, the co
     `hstack ctx collapse 19 <<'NOTE'\n${note}\nNOTE\nhstack ctx collapse 14 <<'NOTE'\nsecond\nNOTE`, `hstack ctx drop 3\nhstack ctx drop 9-11\nhstack ctx collapse 1 <<'N'\nx\nN\n`,
   ]) assert.equal(isCtxCommand(yes) && isOwnCommand(yes), true, yes);
   for (const no of [
+    'hstack ctx undo; rm -rf x', 'hstack ctx undo 0', 'hstack ctx undo $(id)', 'hstack ctx undo 2 | sh', 'hstack ctx versions > x',
     'hstack ctx status; rm -rf x', 'hstack ctx drop 3 && ls', 'hstack ctx list | sh', 'hstack ctx list | tail -8 /etc/passwd', 'hstack ctx list | tail -f', 'hstack ctx list | tail -8 | sh',
     'hstack ctx status | tail -3', 'hstack ctx list > x', 'hstack  ctx status', 'hstack ctx edit 3', 'hstack ctx drop $(id)',
     // The delimiter not quoted: the shell would read the note.
