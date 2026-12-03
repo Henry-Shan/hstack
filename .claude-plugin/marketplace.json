@@ -1,0 +1,14 @@
+{
+  "name": "hstack",
+  "description": "hstack \u2014 makes Claude verify its own work, and shows it.",
+  "owner": {
+    "name": "Henry Shan"
+  },
+  "plugins": [
+    {
+      "name": "hstack",
+      "source": "./",
+      "description": "Makes Claude verify its own work: runs your repo's checks when a turn leaves edits, sends failures back to be fixed, and shows it live in a pane."
+    }
+  ]
+}

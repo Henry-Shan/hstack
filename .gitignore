@@ -1,0 +1,6 @@
+.DS_Store
+node_modules/
+.claude-plugin/types/
+.gstack/
+.impeccable/
+graphify-out/

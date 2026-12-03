@@ -1,0 +1,8 @@
+{
+  "name": "hstack",
+  "version": "0.1.0",
+  "description": "Makes Claude verify its own work: runs your repo's checks when a turn leaves edits, sends failures back to be fixed, and shows it live in a pane.",
+  "author": { "name": "Henry Shan" },
+  "license": "MIT",
+  "types": "./types/index.d.ts"
+}
