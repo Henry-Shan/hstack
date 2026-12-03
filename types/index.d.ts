@@ -81,8 +81,11 @@ export type HstackProofVerdict = {
 
 /** What is known about the project before anything has run. */
 export type HstackProject = {
-  /** Instruction files in force here: the person's own, and each one from the disk's top down. */
-  instructions: { label: string; path: string }[]
+  /**
+   * The CLAUDE.md files in force here, outermost first, each a layer: `global`
+   * (the person's own), `above` (outside the repository), `repo`, `folder`.
+   */
+  instructions: { label: string; path: string; layer?: string }[]
   checks: string[]
   journeys: { name: string; cwd: string }[]
   /**
@@ -90,6 +93,8 @@ export type HstackProject = {
    * gate's, which then asks for one; `off`, nobody's.
    */
   verify: 'optional' | 'required' | 'off'
+  /** What the project says about live context: a budget, where to remind, and the gate. */
+  context?: { budget?: number; reminders?: number[]; gate?: 'fit' | 'shrink' }
 }
 
 /** Which stages Claude has actually used, and when. */
@@ -108,13 +113,15 @@ export type HstackStages = {
   selected?: HstackStageName | null
   /** The journey whose steps the Verify card shows, by test id, when the person picked one. */
   test?: string
-  /** The instruction file open in the Context card's editor, by absolute path. */
+  /** The CLAUDE.md layer open in the Context card's editor, by absolute path. */
   file?: string
+  /** That file is open in the editor: someone may be typing in it. */
+  isEditing?: boolean
   /** Instruction files heard loading in this session, as absolute paths with a label. */
   instructions: { label: string; path: string }[]
 }
 
-/** An instruction file open for editing in the pane. */
+/** One CLAUDE.md layer as the Context card holds it: read to be read, and to be edited. */
 export type HstackDoc = {
   path: string
   label: string
@@ -127,15 +134,68 @@ export type HstackDoc = {
   isProblem?: boolean
   /** Too long to edit in a text field: shown the way out instead. */
   isTooLong?: boolean
+  /** What the file said before the last save from the pane: what `undo` puts back. */
+  before?: string
+  /**
+   * Counts presses of Enter in the editor. The field is drawn under a new
+   * address after each, because a field that has been submitted is emptied by
+   * the surface and takes its text again only when it is a new field.
+   */
+  gen?: number
+  /** Counts the times the editor must take the text afresh: a re-read, an undo. */
+  loaded?: number
+  /** Counts the saves that landed: after one, what the editor holds is what is on disk. */
+  saved?: number
 }
 
 /** How full the context window is, as the status line has it. */
+/** Live context: where the mirror is, what is waiting to become the transcript, and what was last done. */
+export type HstackContext = {
+  /** The person switched it on in this session. */
+  isOn: boolean
+  /** The mirror file. */
+  path?: string
+  /**
+   * An accepted edit the engine has not yet been handed: the context it
+   * makes, how many of the transcript's messages it stands in for, and a
+   * print of them — an edit is not laid over a transcript that changed.
+   */
+  pending?: { items: ({ row: number } | { role: 'user' | 'assistant'; text: string; as?: string })[]; count: number; digest: string }
+  /** What became of the last edit: made by whom, how big before and after, and where it stands. */
+  last?: {
+    at: number
+    by: 'claude' | 'you'
+    /** `accepted`: waiting for the turn to end. `applied`: it is the transcript. `void`: the transcript changed under it. */
+    state: 'accepted' | 'applied' | 'rejected' | 'void'
+    before: number
+    after: number
+    kept: number
+    edited: number
+    removed: number
+    added: number
+    why?: string
+  }
+  /** How many edits have become the transcript. */
+  applied: number
+  /** The reminders already given, by tier. */
+  fired: string[]
+  /** The mirrored context's size, estimated. */
+  tokens?: number
+  /** How many turns the mirror holds; `turns` lists the newest of them. */
+  count?: number
+  turns?: { n: number; role: string; tokens: number; says: string; isNote?: true }[]
+}
+
 export type HstackUsage = {
   /** 0 to 100. */
   percent: number
   tokens?: number
   /** The window's size, in tokens. */
   window: number
+  /** What fills it, largest first, as /context names the parts: an estimate. */
+  parts?: { name: string; tokens: number }[]
+  /** The instruction and memory files that are in the window, and how much of it each takes. */
+  files?: { path: string; tokens: number }[]
 }
 
 export type HstackRun = {
@@ -177,9 +237,14 @@ declare module 'claude-code' {
       project: Shaped<HstackProject | null>
       stages: Shaped<HstackStages>
       usage: Shaped<HstackUsage | null>
-      doc: Shaped<HstackDoc | null>
+      /** Every layer read so far, by absolute path. */
+      docs: Shaped<Record<string, HstackDoc>>
       isPaused: boolean
       isDismissed: boolean
+      /** hstack is switched on in this session: the person ran `/hstack` here. */
+      isOn: boolean
+      /** Live context: the conversation as a file its reader may edit. */
+      context: Shaped<HstackContext>
     }
   }
 }

@@ -47,7 +47,11 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { HstackCheck, HstackJourney, HstackLive, HstackProject, HstackRun, HstackStageName, HstackStages, HstackTest } from '../types'
+import type { HstackCheck, HstackContext, HstackDoc, HstackJourney, HstackLive, HstackProject, HstackRun, HstackStageName, HstackStages, HstackTest } from '../types'
+
+import { guidance as contextGuidance, short } from './context'
+import { after, answer, byHand, handOver, mirror, switchLive } from './live'
+import type { Policy, Size } from './live'
 
 const PANE = 'hstack'
 const TITLE = 'hstack'
@@ -62,9 +66,15 @@ const live = atom({ plugin: 'hstack', key: 'live' } as const, null, { shape: 'li
 const project = atom({ plugin: 'hstack', key: 'project' } as const, null, { shape: 'project-2' })
 const stages = atom({ plugin: 'hstack', key: 'stages' } as const, NO_STAGES, { shape: 'stages-4' })
 const usage = atom({ plugin: 'hstack', key: 'usage' } as const, null, { shape: 'usage-1' })
-const doc = atom({ plugin: 'hstack', key: 'doc' } as const, null, { shape: 'doc-1' })
+const docs = atom({ plugin: 'hstack', key: 'docs' } as const, {}, { shape: 'docs-1' })
 const isPaused = atom({ plugin: 'hstack', key: 'isPaused' } as const, false)
 const isDismissed = atom({ plugin: 'hstack', key: 'isDismissed' } as const, false)
+// Off until the person asks for it in this session: see `/hstack` below.
+const isOn = atom({ plugin: 'hstack', key: 'isOn' } as const, false)
+// Live context: the same value live.ts keeps. Named here as well because a
+// module's reads are checked against the atoms written in its own file.
+const NO_CONTEXT: HstackContext = { isOn: false, applied: 0, fired: [] }
+const context = atom({ plugin: 'hstack', key: 'context' } as const, NO_CONTEXT, { shape: 'context-1' })
 
 type Engine = EngineInterface
 
@@ -218,7 +228,21 @@ const engine = ($: Engine) => `${$.plugin.root}/bin/hstack`
 async function show($: Engine): Promise<void> {
   // Unasked, so the engine seats it only where there is room for a sidebar; on
   // a narrow terminal the status line carries it instead.
-  if (!(await read($, isDismissed))) void $.ui.open({ id: PANE, title: TITLE })
+  if ((await read($, isOn)) && !(await read($, isDismissed))) void $.ui.open({ id: PANE, title: TITLE })
+}
+
+/**
+ * Switch hstack on or off for this session, here and for the hooks Claude
+ * Code runs by itself — the snapshot at each prompt, the gate at each stop —
+ * which look for the session's mark on disk.
+ */
+async function switchOn($: Engine, on: boolean): Promise<void> {
+  await update($, isOn, () => on)
+  try {
+    await $.process.run(['node', engine($), on ? 'on' : 'off', '--session', await $.session.id()], { timeoutMs: 15_000 })
+  } catch {
+    // No Node: the pane still works for looking, and says so when a run is tried.
+  }
 }
 
 /**
@@ -305,6 +329,7 @@ async function sync($: Engine, isFresh = false): Promise<void> {
       checks: facts.checks ?? [],
       journeys: facts.journeys ?? [],
       verify: facts.proof === 'required' ? ('required' as const) : facts.proof === 'off' || facts.proof === false ? ('off' as const) : ('optional' as const),
+      ...(facts.context !== undefined && facts.context !== null && typeof facts.context === 'object' ? { context: facts.context } : {}),
     }))
     await update($, isPaused, () => facts.paused === true)
     if (facts.paused === true) $.ui.status('gate paused')
@@ -489,7 +514,7 @@ async function openFile($: Engine, path: string): Promise<void> {
 /** Put a stage in the card. Pressing the one already there closes the card. */
 async function select($: Engine, name: HstackStageName, isShown: boolean): Promise<void> {
   await update($, stages, s => {
-    const { file: _file, ...rest } = s
+    const { isEditing: _isEditing, ...rest } = s
     return { ...rest, selected: isShown ? null : name }
   })
 }
@@ -519,34 +544,97 @@ const drafts = new Map<string, string>()
 // book. Past this, the file is opened in the person's own editor instead.
 const EDITABLE = 60_000
 
+// Files being read for the card, by path: asked for once however many times
+// the pane redraws meanwhile.
+const loading = new Set<string>()
+
+// Where the pane was last drawn — docked, or with the whole window — for the
+// one helper that has to ask for the keyboard without changing that.
+let seat: string = 'dock'
+// Where the pane sat when an editor was opened, so that it can go back there.
+let editFrom: string | undefined
+
 /**
- * Open an instruction file in the Context card, to be edited where it is listed.
+ * Is this one of Claude's own instruction files?
  *
- * The files Claude works under are the ones a person most wants to correct
- * the moment they see what Claude did with them. Listing them and sending the
- * person to another program to change one was a list, not a tool.
+ * Only these are shown. An AGENTS.md is written for other tools, and a memory
+ * index is not something a person edits; the person this was built for asked
+ * for the CLAUDE.md layers and nothing else.
  */
-async function edit($: Engine, file: { label: string; path: string }): Promise<void> {
+const isClaudeFile = (path: string) => /(^|\/)CLAUDE(\.local)?\.md$/.test(path)
+
+/**
+ * Read one CLAUDE.md layer for the Context card.
+ *
+ * The card shows what the files say, not only that they exist: "2 instruction
+ * files" answers nothing a person opening the card wants to know. Started by
+ * the drawing that needs the text and not awaited by it; the pane draws
+ * without, and again when it arrives.
+ */
+async function load($: Engine, file: { label: string; path: string }): Promise<void> {
+  if (loading.has(file.path)) return
+  loading.add(file.path)
   try {
     const text = await $.fs.read(file.path)
     const { version } = await $.fs.stat(file.path)
-    await update($, doc, () => ({
-      path: file.path, label: file.label, text,
-      ...(version !== undefined ? { version } : {}),
-      ...(text.length > EDITABLE ? { isTooLong: true } : {}),
-      ...(drafts.has(file.path) && drafts.get(file.path) !== text ? { note: 'unsaved changes from before are still here' } : {}),
-    }))
-    await update($, stages, s => ({ ...s, selected: 'context' as const, file: file.path }))
+    await update($, docs, all => {
+      const was = all[file.path]
+      return {
+        ...all,
+        [file.path]: {
+          path: file.path, label: file.label, text,
+          ...(version !== undefined ? { version } : {}),
+          ...(text.length > EDITABLE ? { isTooLong: true } : {}),
+          // What happened to a save is kept while the text is still that text.
+          ...(was !== undefined && was.note !== undefined && was.text === text ? { note: was.note, ...(was.isProblem === true ? { isProblem: true } : {}) } : {}),
+          ...(was !== undefined && was.before !== undefined && was.text === text ? { before: was.before } : {}),
+          ...(was?.gen !== undefined ? { gen: was.gen } : {}),
+          ...(was?.saved !== undefined ? { saved: was.saved } : {}),
+          loaded: (was?.loaded ?? 0) + (was !== undefined && was.text !== text ? 1 : 0),
+        },
+      }
+    })
   } catch {
-    $.ui.toast(`Could not read ${file.label}`)
-    return
+    await update($, docs, all => ({ ...all, [file.path]: { path: file.path, label: file.label, text: '', note: 'This file could not be read.', isProblem: true } }))
+  } finally {
+    loading.delete(file.path)
   }
-  // The keys go to the field at once. Without this the focus stays where the
-  // person left it — on the row they pressed, which is no longer there — and
-  // the first letter typed goes to the prompt instead; in a live terminal it
-  // also took the pane out of the whole window. A site that does not hold the
-  // keys (a mouse press may not give them) refuses, and a click on the field
-  // does the same job.
+}
+
+/**
+ * Open a layer in the editor, to be changed where it is read.
+ *
+ * The files Claude works under are the ones a person most wants to correct
+ * the moment they see what Claude did with them.
+ */
+async function edit($: Engine, file: { label: string; path: string }): Promise<void> {
+  await load($, file)
+  const now = (await read($, docs))[file.path]
+  if (now === undefined || (now.isProblem === true && now.text === '')) return
+  if (drafts.has(file.path) && drafts.get(file.path) !== now.text) {
+    await update($, docs, all => ({ ...all, [file.path]: { ...now, note: 'unsaved changes from before are still here' } }))
+  }
+  await update($, stages, s => ({ ...s, selected: 'context' as const, file: file.path, isEditing: true }))
+  // The keys have to reach the editor, and by themselves they do not. Pressed
+  // with the keyboard, the focus stays on a button that is no longer there;
+  // pressed with the mouse — which is how the person this was built for
+  // presses things — the pane never had the keys at all, and every letter
+  // typed after clicking "edit" went to the prompt box. That is what "I cannot
+  // edit the files easily" was — and, typed into the prompt box and followed
+  // by Enter, it was a prompt sent to Claude.
+  //
+  // A docked pane cannot be given the keys for an editor of its own: there,
+  // the surface hands them over on a click in it and on nothing else. A pane
+  // with the whole window can. So editing takes the window — which an editor
+  // is better for anyway — and gives it back when the editing is done. Escape
+  // leaves it sooner, with the editor still open in the docked pane, where a
+  // click in the text takes the keys.
+  if (editFrom === undefined) editFrom = seat
+  try {
+    await $.ui.open({ id: PANE, title: TITLE, focus: true, placement: 'full' })
+  } catch {
+    /* no surface to focus: the editor can still be clicked */
+  }
   try {
     await $.ui.focus({ requestId: PANE, key: 'editor' })
   } catch {
@@ -555,59 +643,225 @@ async function edit($: Engine, file: { label: string; path: string }): Promise<v
 }
 
 /**
- * Write the editor's text to the file — only if the file is still the one
- * that was opened.
- *
- * Claude edits these files too, and so does the person's own editor. A save
- * that lands on a file changed since it was read would silently undo that
- * change, so the write is conditional on the version read. A miss says so and
- * takes the new version: saving again is then a decision to overwrite.
+ * Save, and — where the file is the mirror of this conversation — take what
+ * the person wrote as an edit to the context, as Claude's own edits are taken.
  */
-async function save($: Engine, path: string, text: string): Promise<void> {
-  const open = await read($, doc)
-  if (open === null || open.path !== path) return
+async function saved($: Engine, path: string, typed: string): Promise<void> {
+  await save($, path, typed)
+  const held = await read($, context)
+  if (!held.isOn || held.path !== path) return
+  const { policy, size } = await sizing($)
+  const came = await byHand($, policy, size)
+  // What became of it, where a save's own note stands; the file is read
+  // again, since an accepted edit is rewritten in the mirror's own form.
+  await reread($, path)
+  // Said to the person, not to Claude: the same facts, and when it takes hold for them.
+  const said = came === null ? null : came.replace(/^\[live context: |\]$/g, '').replace(/ It is your context from the end of this turn, or sooner if the window fills\.$/, ' It becomes the conversation when the next turn ends.')
+  if (said !== null) await update($, docs, all => (all[path] !== undefined ? { ...all, [path]: { ...all[path], note: said } } : all))
+}
+
+// A save that would empty a file, or take most of it away, is asked for
+// twice: the text it was first refused for, by path.
+const doubted = new Map<string, string>()
+
+/**
+ * Write the editor's text to the file — carefully.
+ *
+ * These are the files a person's every session is run under, Enter saves, and
+ * there is no "are you sure". A person's global CLAUDE.md was found empty
+ * after this editor had been used on it. So a save now does four things the
+ * first one did not:
+ *
+ *   - nothing, if nothing changed;
+ *   - refuses, once, a text that would empty the file or remove more than
+ *     half of it — the same text saved again is a decision, not a slip;
+ *   - keeps a copy of the file as it stands before writing, and does not
+ *     write if the copy cannot be made;
+ *   - remembers what the file said, so that one press puts it back.
+ *
+ * And as before, it writes only if the file is still the one that was read:
+ * Claude edits these files too, and a save must not silently undo that.
+ */
+async function save($: Engine, path: string, typed: string): Promise<void> {
+  const open = (await read($, docs))[path]
+  if (open === undefined) return
+  // Every Enter draws the field anew, whatever comes of it. A text field is
+  // emptied by the surface when it is submitted, as a prompt box is, and is
+  // given its `value` again only if the value has changed — which, after a
+  // save of what the file already said, it has not. The first version left
+  // that emptied field on screen over a file that was not empty; the next
+  // Enter saved the emptiness. That is how a person's global CLAUDE.md came
+  // to be zero bytes long.
+  const gen = (open.gen ?? 0) + 1
+  const put = (next: Partial<HstackDoc>) => update($, docs, all => ({ ...all, [path]: { ...open, ...next, gen } }))
+  // hstack's own editor keeps its address and its keys; the surface's field,
+  // where that is what is drawn, has a new address after each Enter.
+  const refocus = async () => {
+    for (const key of ['editor', `editor-${gen}`]) {
+      try {
+        const moved = await $.ui.focus({ requestId: PANE, key })
+        if (moved.deny === undefined) return
+      } catch {
+        /* not drawn under that address: try the other */
+      }
+    }
+  }
+  // A text field has no last newline to give back; a file that ended in one
+  // still does.
+  const text = open.text.endsWith('\n') && typed !== '' && !typed.endsWith('\n') ? `${typed}\n` : typed
+  if (text === open.text) {
+    drafts.delete(path)
+    doubted.delete(path)
+    const { isProblem: _isProblem, ...rest } = open
+    await update($, docs, all => ({ ...all, [path]: { ...rest, note: 'no changes to save', gen, saved: (open.saved ?? 0) + 1 } }))
+    await refocus()
+    return
+  }
+  const had = open.text.split('\n').length
+  const has = text.split('\n').length
+  const isEmptying = text.trim() === '' && open.text.trim() !== ''
+  const isGutting = !isEmptying && open.text.length > 200 && text.length < open.text.length / 2
+  if ((isEmptying || isGutting) && doubted.get(path) !== text) {
+    doubted.set(path, text)
+    drafts.set(path, text)
+    await put({
+      note: isEmptying ? 'not saved: this would empty the file. Save again to really do that.' : `not saved: this would cut the file from ${count(had, 'line')} to ${has}. Save again to really do that.`,
+      isProblem: true,
+    })
+    await refocus()
+    return
+  }
+  doubted.delete(path)
   try {
+    // The copy first. Without it, nothing is written.
+    const kept = await $.process.run(['node', engine($), 'keep', path], { timeoutMs: 15_000 })
+    if (kept.exitCode !== 0) {
+      drafts.set(path, text)
+      await put({ note: 'not saved: a copy of the file as it stands could not be kept first.', isProblem: true })
+      await refocus()
+      return
+    }
+    const saved = `saved · ${count(has, 'line')} · the version before is kept`
     if (open.version !== undefined) {
       const wrote = await $.fs.write(path, text, { ifVersion: open.version })
       if (!wrote.isSet) {
         drafts.set(path, text)
-        await update($, doc, d => (d === null ? d : { ...d, version: wrote.version, note: 'not saved: the file changed on disk since it was opened. Save again to overwrite it.', isProblem: true }))
+        await put({ version: wrote.version, note: 'not saved: the file changed on disk since it was opened. Save again to overwrite it.', isProblem: true })
+        await refocus()
         return
       }
       drafts.delete(path)
-      await update($, doc, d => (d === null ? d : { path: d.path, label: d.label, text, version: wrote.version, note: `saved · ${count(text.split('\n').length, 'line')}` }))
+      await update($, docs, all => ({ ...all, [path]: { path, label: open.label, text, version: wrote.version, note: saved, before: open.text, gen, loaded: open.loaded ?? 0, saved: (open.saved ?? 0) + 1 } }))
+      await refocus()
       return
     }
     await $.fs.write(path, text)
     drafts.delete(path)
-    await update($, doc, d => (d === null ? d : { path: d.path, label: d.label, text, note: `saved · ${count(text.split('\n').length, 'line')}` }))
+    await update($, docs, all => ({ ...all, [path]: { path, label: open.label, text, note: saved, before: open.text, gen, loaded: open.loaded ?? 0, saved: (open.saved ?? 0) + 1 } }))
   } catch {
     drafts.set(path, text)
-    await update($, doc, d => (d === null ? d : { ...d, note: 'not saved: the file could not be written', isProblem: true }))
+    await put({ note: 'not saved: the file could not be written', isProblem: true })
+  }
+  await refocus()
+}
+
+/** Put back what the file said before the last save from the pane. */
+async function undo($: Engine, path: string): Promise<void> {
+  const open = (await read($, docs))[path]
+  if (open === undefined || open.before === undefined) return
+  const before = open.before
+  try {
+    const kept = await $.process.run(['node', engine($), 'keep', path], { timeoutMs: 15_000 })
+    if (kept.exitCode !== 0) return
+    const wrote = open.version !== undefined ? await $.fs.write(path, before, { ifVersion: open.version }) : (await $.fs.write(path, before), undefined)
+    if (wrote !== undefined && !wrote.isSet) {
+      await update($, docs, all => ({ ...all, [path]: { ...open, version: wrote.version, note: 'not undone: the file changed on disk since it was saved.', isProblem: true } }))
+      return
+    }
+    drafts.delete(path)
+    await update($, docs, all => ({
+      ...all,
+      [path]: { path, label: open.label, text: before, ...(wrote !== undefined ? { version: wrote.version } : {}), note: 'undone: the file is as it was before the save', before: open.text, gen: (open.gen ?? 0) + 1, loaded: (open.loaded ?? 0) + 1, saved: open.saved ?? 0 },
+    }))
+  } catch {
+    await update($, docs, all => ({ ...all, [path]: { ...open, note: 'not undone: the file could not be written', isProblem: true } }))
   }
 }
 
-/** Back from the editor to the list of files. What was typed and not saved is kept. */
+/** Back from the editor to reading the layers. What was typed and not saved is kept. */
 async function shut($: Engine): Promise<void> {
   await update($, stages, s => {
-    const { file: _file, ...rest } = s
+    const { isEditing: _isEditing, file: _file, ...rest } = s
     return rest
   })
-  await update($, doc, () => null)
+  // The window was taken for the editing: it is given back with it.
+  const from = editFrom
+  editFrom = undefined
+  if (from !== undefined && from !== 'full') {
+    try {
+      await $.ui.open({ id: PANE, title: TITLE })
+    } catch {
+      /* nowhere to seat it: nothing to give back */
+    }
+  }
+}
+
+/** A file was written — by Claude, or by a tool: what the card shows of it is out of date. */
+async function reread($: Engine, path: string): Promise<void> {
+  const held = (await read($, docs))[path]
+  if (held === undefined) return
+  // Not under someone's typing: their text is theirs until they save, and
+  // the save itself will say if the file moved underneath them.
+  const st = await read($, stages)
+  if (st.isEditing === true && st.file === path) return
+  await load($, { label: held.label, path })
+}
+
+/** Bring one layer to the top of the pane's window. */
+async function jump($: Engine, key: string): Promise<void> {
+  try {
+    await $.ui.scroll({ in: PANE, to: { key }, block: 'start' })
+  } catch {
+    /* nothing to scroll: it is on screen already */
+  }
 }
 
 /** Read how full the context window is, for the bar at the top of the pane. */
-async function meter($: Engine): Promise<void> {
+async function meter($: Engine, withParts = false): Promise<void> {
   try {
-    const { context } = await $.session.usage()
+    // The parts are /context's own breakdown, estimated on this machine: no
+    // request is sent for them. Asked for at the ends of a turn, not at every
+    // step of one — and never at the cost of the bar: a breakdown that cannot
+    // be had, or comes back without a field, leaves the plain reading.
+    let context = (await $.session.usage()).context
+    let breakdown: typeof context.breakdown
+    if (withParts) {
+      try {
+        const detailed = (await $.session.usage({ breakdown: 'summary' })).context
+        breakdown = detailed.breakdown
+        if (typeof detailed.window === 'number' && detailed.window > 0) context = detailed
+      } catch {
+        /* no breakdown here: the bar alone */
+      }
+    }
     if (typeof context.window !== 'number' || context.window <= 0) return
     const percent = context.percent ?? (context.tokens !== undefined ? Math.round((context.tokens / context.window) * 100) : undefined)
     if (percent === undefined) return
-    await update($, usage, was =>
-      was !== null && was.percent === percent && was.tokens === context.tokens && was.window === context.window
-        ? was
-        : { percent, window: context.window, ...(context.tokens !== undefined ? { tokens: context.tokens } : {}) },
-    )
+    const parts = (breakdown?.categories ?? [])
+      .filter(c => c.kind === 'used' && c.tokens > 0)
+      .sort((a, b) => b.tokens - a.tokens)
+      .slice(0, 6)
+      .map(c => ({ name: c.name, tokens: c.tokens }))
+    // The files Claude Code itself says are in the window — its own account
+    // of what was plugged in, which is better than any guess from the disk.
+    const inWindow = (breakdown?.memoryFiles ?? []).filter(m => typeof m.path === 'string' && m.path !== '').map(m => ({ path: m.path, tokens: m.tokens }))
+    await update($, usage, was => ({
+      percent, window: context.window,
+      ...(context.tokens !== undefined ? { tokens: context.tokens } : {}),
+      // A reading without parts keeps the last parts: they move slowly.
+      ...(parts.length > 0 ? { parts } : was?.parts !== undefined ? { parts: was.parts } : {}),
+      ...(inWindow.length > 0 ? { files: inWindow } : was?.files !== undefined ? { files: was.files } : {}),
+    }))
   } catch {
     // No reading yet, or the session is ending: the bar is simply not drawn.
   }
@@ -618,6 +872,18 @@ async function pickTest($: Engine, id: string): Promise<void> {
   await update($, stages, s => ({ ...s, test: id }))
 }
 
+/** What the project says about live context, and how full the window is: what every call into live.ts is given. */
+async function sizing($: Engine): Promise<{ policy: Policy; size: Size }> {
+  const facts = await read($, project)
+  const used = await read($, usage)
+  return { policy: facts?.context ?? {}, size: { ...(used?.tokens !== undefined ? { tokens: used.tokens } : {}), ...(used?.window !== undefined ? { window: used.window } : {}) } }
+}
+
+/** Is live context on, in a session hstack is on in? */
+async function isLive($: Engine): Promise<boolean> {
+  return (await read($, isOn)) && (await read($, context)).isOn
+}
+
 /**
  * Show the journey's real screens, in the person's browser.
  *
@@ -625,9 +891,10 @@ async function pickTest($: Engine, id: string): Promise<void> {
  * as coloured blocks; the person it was built for called that blurry, and
  * after it was sharpened, scrambled — how block characters are drawn is each
  * terminal's own affair, and most terminals cannot show an image at all. So
- * the pictures are shown where pictures can be: the engine writes the journey
- * as one page, every step with its screen, and opens it. With a step given,
- * the page opens on that step.
+ * the pictures are shown where pictures can be: the engine serves the journeys
+ * as a page, to this machine only, and opens it — every step with its screen.
+ * With a step given, the page opens on that step. The page is live: left
+ * open, it shows the next run as it happens, so this is pressed once.
  */
 async function watch($: Engine, test: string, step?: number): Promise<void> {
   try {
@@ -650,7 +917,7 @@ async function follows($: Engine): Promise<void> {
     if (s.selected === undefined && s.test === undefined) return s
     // Someone typing in the editor keeps the card, whatever else happens: the
     // rows above still turn red, and their text is not taken from under them.
-    if (s.file !== undefined) return s
+    if (s.isEditing === true) return s
     const { selected: _selected, test: _test, ...rest } = s
     return rest
   })
@@ -705,38 +972,74 @@ function guidance(p: HstackProject | null): string | null {
 }
 
 export const register: Register = on => {
+  // A new session gets the command and nothing else. hstack used to start
+  // with every session it was installed in: its workflow in Claude's
+  // instructions, a snapshot at each prompt, the gate at each stop. The
+  // person it was built for did not want a tool working on a session they
+  // had not asked it into, so it is off until `/hstack` is typed there.
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'hstack',
-      description: "Show hstack's stages in a pane; pause or resume its end-of-turn gate",
-      argumentHint: '[pause|resume]',
+      description: 'Switch hstack on in this session and show its pane; `off` switches it off, `pause` and `resume` its end-of-turn gate, `context` lets Claude edit its own context',
+      argumentHint: '[off|pause|resume|context|context off]',
     })
     const started = await next(e)
-    void sync($)
-    void meter($)
+    // A session being resumed, or the plugin reloaded, was already asked in.
+    if (await read($, isOn)) {
+      void sync($)
+      void meter($, true)
+    }
     return started
   })
 
   on('command.run', { command: 'hstack' }, async ($, e) => {
     const arg = e.args.trim().toLowerCase()
+    if (arg === 'off') {
+      if ((await read($, context)).isOn) await switchLive($, false, engine($), {}, {})
+      await switchOn($, false)
+      $.ui.status(undefined)
+      try {
+        await $.ui.close({ id: PANE })
+      } catch {
+        /* it was not open */
+      }
+      return { text: 'hstack is off in this session. /hstack switches it back on.' }
+    }
+    const wasOn = await read($, isOn)
+    if (!wasOn) await switchOn($, true)
+    // `/hstack context`: let Claude edit the conversation it reads. Its own
+    // switch, off until asked for: it changes what a session is, not only
+    // what is checked at its end.
+    if (arg === 'context' || arg === 'context on' || arg === 'context off') {
+      const { policy, size } = await sizing($)
+      const path = await switchLive($, arg !== 'context off', engine($), policy, size)
+      await update($, isDismissed, () => false)
+      await $.ui.open({ id: PANE, title: TITLE })
+      if (arg === 'context off') return { text: 'Live context is off: the conversation is the engine\'s alone again.' }
+      return { text: path === null ? 'Live context could not be switched on: the mirror could not be made.' : `Live context is on, from the next prompt. Claude may edit ${path}; what it says becomes the conversation when a turn ends.` }
+    }
     // Asking for it by name is the person saying they want the pane back.
     await update($, isDismissed, () => false)
     await $.ui.open({ id: PANE, title: TITLE })
+    if (!wasOn) {
+      void sync($)
+      void meter($, true)
+    }
     if (arg === 'pause' || arg === 'resume') {
       await setPaused($, arg === 'pause')
       return { text: arg === 'pause' ? 'The gate is paused for this checkout.' : 'The gate is back on.' }
     }
-    return { text: 'Pane opened.' }
+    return { text: wasOn ? 'Pane opened.' : 'hstack is on in this session, from the next prompt. Pane opened.' }
   })
 
   // A turn of Claude's own — not a slash command, which starts none. The facts
   // are read again: the session may have moved to another project, and grey
   // lines describing the last one would be wrong about this one.
   on('turn.start', async ($, e, next) => {
-    if (e.agentId === undefined) {
+    if (e.agentId === undefined && (await read($, isOn))) {
       await follows($)
       void sync($)
-      void meter($)
+      void meter($, true)
     }
     return next(e)
   })
@@ -746,15 +1049,69 @@ export const register: Register = on => {
   // A step is a stream — the model's answer as it arrives — so the hook is a
   // generator that passes every piece on and reads the meter once it is over.
   on('turn.step', async function* ($, e, next) {
+    // LIVE CONTEXT. The mirror is written before the request it mirrors, so
+    // that it is what Claude is reading when Claude decides to edit it. A
+    // mirror that cannot be written costs the mirror, never the request.
+    if (e.agentId === undefined && (await isLive($))) {
+      try {
+        const { policy, size } = await sizing($)
+        await mirror($, policy, size)
+      } catch {
+        /* the request goes ahead without it */
+      }
+    }
     const stepped = yield* next(e)
-    void meter($)
+    if (await read($, isOn)) void meter($)
     return stepped
   })
 
   on('turn.complete', async ($, e, next) => {
     const completed = await next(e)
-    void meter($)
+    // An edit Claude made to its context this turn becomes the transcript
+    // here: the one moment a plugin may replace it.
+    if (e.agentId === undefined && (await isLive($))) {
+      try {
+        const { policy, size } = await sizing($)
+        await handOver($, policy, size)
+      } catch {
+        /* the edit waits for the next turn's end */
+      }
+    }
+    if (await read($, isOn)) void meter($, true)
     return completed
+  })
+
+  // The engine compacts — at this plugin's asking as a turn ends, or by
+  // itself when the window fills. Where Claude has edited its context, that
+  // edit is the compaction.
+  on('session.compact', ($, e, next) => answer($, e, next))
+
+  // After any tool call of Claude's own: was the mirror edited, and is the
+  // context near a tier? What there is to say rides behind the tool's result.
+  on('tool.call', async ($, e, next) => {
+    const ran = await next(e)
+    if (e.agentId !== undefined || ran.deny !== undefined || !(await isLive($))) return ran
+    try {
+      const path = (await read($, context)).path ?? ''
+      const call = e as { command?: unknown; file_path?: unknown }
+      const touched = (typeof call.command === 'string' && (call.command.includes(path) || /(?:^|[\s;&|(])hstack\s+ctx\s+(?:collapse|drop)\b/.test(call.command))) || call.file_path === path
+      const { policy, size } = await sizing($)
+      const said = await after($, touched, policy, size)
+      if (said.length === 0 || ran.isError === true) return ran
+      return { ...ran, context: [...(ran.context ?? []), ...said] }
+    } catch {
+      return ran
+    }
+  })
+
+  // The mirror is Claude's to edit: its file tools need no asking there, and
+  // there only. (Its `hstack ctx` commands are approved with hstack's others.)
+  on('tool.check', async ($, e, next) => {
+    if (e.tool !== 'Edit' && e.tool !== 'Write' && e.tool !== 'Read') return next(e)
+    const path = (await read($, context)).path
+    const asked = (e.input as { file_path?: unknown } | undefined)?.file_path
+    if (path === undefined || asked !== path || !(await isLive($))) return next(e)
+    return { decision: 'allow' as const, reason: "hstack's mirror of this conversation, which Claude may edit" }
   })
 
   // An edit is what makes a result old. One registration per tool, written
@@ -762,19 +1119,25 @@ export const register: Register = on => {
   // checker ran out of stack working out what `e` was.
   on('tool.call', { tool: 'Edit' }, async ($, e, next) => {
     const ran = await next(e)
-    if (ran.deny === undefined && ran.isError !== true) void edited($)
+    if (ran.deny === undefined && ran.isError !== true && (await read($, isOn))) {
+      void edited($)
+      void reread($, e.file_path)
+    }
     return ran
   }).catch(($, e, next) => next(e))
 
   on('tool.call', { tool: 'Write' }, async ($, e, next) => {
     const ran = await next(e)
-    if (ran.deny === undefined && ran.isError !== true) void edited($)
+    if (ran.deny === undefined && ran.isError !== true && (await read($, isOn))) {
+      void edited($)
+      void reread($, e.file_path)
+    }
     return ran
   }).catch(($, e, next) => next(e))
 
   on('tool.call', { tool: 'NotebookEdit' }, async ($, e, next) => {
     const ran = await next(e)
-    if (ran.deny === undefined && ran.isError !== true) void edited($)
+    if (ran.deny === undefined && ran.isError !== true && (await read($, isOn))) void edited($)
     return ran
   }).catch(($, e, next) => next(e))
 
@@ -792,13 +1155,22 @@ export const register: Register = on => {
   // Tell Claude the stages exist, in terms of what this project actually has.
   on('prompt.compose', async ($, e, next) => {
     const composed = await next(e)
+    // Not a word to Claude in a session that has not asked for hstack.
+    if (!(await read($, isOn))) return composed
     const text = guidance(await read($, project))
-    if (text === null) return composed
-    return { sections: [...composed.sections, { id: 'hstack:stages', text, scope: 'session' as const }] }
+    const sections = text === null ? [...composed.sections] : [...composed.sections, { id: 'hstack:stages', text, scope: 'session' as const }]
+    // LIVE CONTEXT, where it is on: how the file works, said once.
+    const held = await read($, context)
+    if (held.isOn && held.path !== undefined) {
+      const { policy, size } = await sizing($)
+      sections.push({ id: 'hstack:context', text: contextGuidance(held.path, policy.budget ?? size.window), scope: 'session' as const })
+    }
+    return sections.length === composed.sections.length ? composed : { sections }
   })
 
   // CHECKS and VERIFY, from the commands Claude runs.
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
+    if (!(await read($, isOn))) return next(e)
     // CHECKS, when Claude runs them as the closing step of its own task: lit
     // as running while the command is, and then with what it found. `verify`
     // is the command's older name.
@@ -823,6 +1195,19 @@ export const register: Register = on => {
     return ran
   }).catch(($, e, next) => next(e))
 
+  // The editor has no engine to call: it posts what it wants done.
+  on('ui.message', async ($, e, next) => {
+    const asked = e.data as { kind?: string; path?: string; text?: string; isDirty?: boolean } | null
+    if (e.requestId !== PANE || asked === null || typeof asked !== 'object' || typeof asked.path !== 'string' || typeof asked.text !== 'string') return next(e)
+    if (asked.kind === 'save') await saved($, asked.path, asked.text)
+    else if (asked.kind === 'done') {
+      // What was typed and not saved is kept for the next time it is opened.
+      if (asked.isDirty === true) drafts.set(asked.path, asked.text)
+      await shut($)
+    }
+    return next(e)
+  })
+
   // The person closed the pane: do not put it back on the next run. /hstack does.
   on('ui.close', async ($, e, next) => {
     if (e.id === PANE && e.origin.kind === 'person') await update($, isDismissed, () => true)
@@ -830,7 +1215,7 @@ export const register: Register = on => {
   })
 
   on('classic.Stop', async ($, e, next) => {
-    if (!(await read($, isPaused))) {
+    if ((await read($, isOn)) && !(await read($, isPaused))) {
       await new Promise<void>(resolve => {
         void drive($, ['gate', '--prerun', '--session', e.session_id], e.cwd, resolve)
       })
@@ -841,10 +1226,14 @@ export const register: Register = on => {
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const table = $.ui.resolve(e)
     const { Box, Button, Input, Text } = table
-    // The terminal is the one surface whose rows are cells — told apart here
-    // by an element only its table has — and the widths below are counted
-    // for it.
-    const isTerminal = 'Raster' in table
+    // The terminal is the one surface whose rows are cells, and the widths
+    // below are counted for it. Asked of the event, not of the table: a table
+    // answers to every element's name, drawing nothing for one its surface
+    // lacks, so "is it in the table" is true everywhere — which is how an
+    // editor the surface could not run was once drawn as nothing at all.
+    const isTerminal = e.surface === 'terminal'
+    // hstack's own editor is a drawing module, and two surfaces run those.
+    const hasEditor = e.surface === 'terminal' || e.surface === 'desktop'
 
     // ── the seat, and the room it gives
     // Docked, the pane is a column: rows, then a card as tall as its content.
@@ -879,7 +1268,21 @@ export const register: Register = on => {
     const onDisk = facts?.instructions ?? []
     // What is on disk for this directory, then anything heard loading that is
     // not already among it — a nested file, reached only as work got there.
-    const files = [...onDisk, ...st.instructions.filter(b => !onDisk.some(i => i.path === b.path))]
+    seat = e.props.placement
+    // The layers: what is on disk for this directory, outermost first, then
+    // any CLAUDE.md heard loading or reported in the window that is not among
+    // them — a nested one, reached only as work got there.
+    type Layer = { label: string; path: string; layer?: string }
+    const sized = (await read($, usage))?.files ?? []
+    const nameOf = (path: string) => {
+      const home = /^(\/Users\/[^/]+|\/home\/[^/]+)\/(.+)$/.exec(path)
+      const tail = (home?.[2] ?? path).split('/')
+      return `${home !== null ? '~/' : ''}${tail.length > 3 ? `…/${tail.slice(-2).join('/')}` : tail.join('/')}`
+    }
+    const files: Layer[] = [...onDisk]
+    for (const heard of st.instructions) if (isClaudeFile(heard.path) && !files.some(f => f.path === heard.path)) files.push(heard)
+    for (const m of sized) if (isClaudeFile(m.path) && !files.some(f => f.path === m.path)) files.push({ label: nameOf(m.path), path: m.path })
+    const sizeOf = (path: string) => sized.find(m => m.path === path)?.tokens
     const proofVerdict = runIsCurrent ? r.proof : undefined
 
     type Tone = 'off' | 'on' | 'busy' | 'good' | 'bad' | 'warn'
@@ -891,7 +1294,7 @@ export const register: Register = on => {
 
     // ── context
     const contextTone: Tone = files.length > 0 ? 'on' : 'off'
-    const contextLine = files.length > 0 ? count(files.length, 'instruction file') : 'no CLAUDE.md or AGENTS.md here'
+    const contextLine = files.length > 0 ? count(files.length, 'CLAUDE.md layer') : 'no CLAUDE.md here'
 
     // ── checks
     // Grey, but not blank: a stage that is no longer about the code as it
@@ -1171,15 +1574,107 @@ export const register: Register = on => {
       )
     }
 
-    // A file pressed opens here, in a text field as tall as the card allows.
-    // Enter saves, because that is what Enter does in a field; a new line is
-    // typed as it is in the prompt box. The field draws both hints itself
-    // while it has the keys.
-    const opened = await read($, doc)
-    const editing = opened !== null && st.file === opened.path ? opened : null
-    const editorRows = isWide ? Math.max(8, cardRows - 8) : 14
+    // ── the context card: every CLAUDE.md layer, in full, and what fills the window
+    // The card first listed the files' names; asked what Claude was working
+    // under, it answered "two files". Then it showed one file, cut off after
+    // eighteen lines, which could be neither read to the end nor scrolled.
+    // Now every layer is drawn whole, outermost first, and the pane scrolls as
+    // any pane does — the wheel, Page Up and Page Down — with a note pinned to
+    // the top of the window saying how far through one is.
+    const all = await read($, docs)
+    if (shown === 'context') for (const f of files) if (all[f.path] === undefined) void load($, f)
+    const editing = st.isEditing === true && st.file !== undefined ? all[st.file] : undefined
+    const used = await read($, usage)
+    const tokens = (n: number) => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(n % 1_000_000 === 0 ? 0 : 1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n))
+
+    // LIVE CONTEXT: the last layer of what Claude reads, and the one Claude
+    // may rewrite — the conversation itself. Shown as its turns, newest
+    // last, with what was written in a message's place marked: that mark is
+    // where the context is no longer what was said but what was kept of it.
+    const held = await read($, context)
+    const SHOWN_TURNS = 12
+    const liveBody = () => {
+      const last = held.last
+      const who = last?.by === 'you' ? 'You' : 'Claude'
+      const when = last !== undefined ? new Date(last.at).toTimeString().slice(0, 5) : ''
+      const did = last === undefined ? '' : [last.edited > 0 ? `${last.edited} rewritten` : '', last.removed > 0 ? `${last.removed} removed` : '', last.added > 0 ? count(last.added, 'note') : ''].filter(Boolean).join(', ')
+      const sizes = last === undefined ? '' : `~${short(last.before)} → ~${short(last.after)} tokens${did !== '' ? ` (${did})` : ''}`
+      const came =
+        last === undefined
+          ? undefined
+          : last.state === 'rejected'
+            ? `${who === 'You' ? 'Your' : "Claude's"} edit at ${when} was not accepted: ${last.why ?? 'it did not fit'}.`
+            : last.state === 'void'
+              ? `${who === 'You' ? 'Your' : "Claude's"} edit at ${when} was dropped: the conversation changed under it.`
+              : `${who} edited it at ${when}: ${sizes}. ${last.state === 'applied' ? 'It is the conversation now.' : who === 'You' ? 'It becomes the conversation when the next turn ends.' : 'It becomes the conversation when this turn ends.'}`
+      const turns = held.turns ?? []
+      const tail = turns.slice(-SHOWN_TURNS)
+      const earlier = (held.count ?? turns.length) - tail.length
+      const wide = String(tail.at(-1)?.n ?? 1).length
+      return (
+        <Box flexDirection="column" marginTop={held.isOn ? 0 : 1} marginBottom={held.isOn ? 1 : 0}>
+          <Box flexDirection="row" gap={1}>
+            <Box flexGrow={1} flexShrink={1}>
+              <Text wrap="truncate-end">
+                <Text bold>live context</Text>
+                <Text dimColor>{'  the conversation, as Claude will next read it'}</Text>
+              </Text>
+            </Box>
+            {held.isOn && held.path !== undefined && (
+              <Box flexShrink={0}>
+                <Button key="edit-live" label="edit" plain dimColor onPress={() => edit($, { label: 'live context', path: held.path ?? '' })} />
+              </Box>
+            )}
+          </Box>
+          {!held.isOn && quiet('Off. /hstack context lets Claude edit the conversation it reads: shorten what it has used, keep what it needs.')}
+          {held.isOn && quiet(`${count(held.count ?? turns.length, 'turn')}, ~${short(held.tokens ?? 0)} tokens${held.applied > 0 ? `, ${count(held.applied, 'edit')} applied` : ''}`)}
+          {held.isOn && came !== undefined && (
+            <Text color={last?.state === 'rejected' || last?.state === 'void' ? 'warning' : undefined} wrap="wrap">
+              {came}
+            </Text>
+          )}
+          {held.isOn && earlier > 0 && quiet(`… ${count(earlier, 'earlier turn')}`)}
+          {held.isOn &&
+            tail.map(t => (
+              <Text wrap="truncate-end" dimColor={t.isNote !== true}>
+                {`${String(t.n).padStart(wide)} ${t.isNote === true ? '✎' : ' '} ${t.role.slice(0, 11).padEnd(11)} ${short(t.tokens).padStart(5)}  ${t.says}`}
+              </Text>
+            ))}
+        </Box>
+      )
+    }
+    const LAYER: Record<string, string> = { global: 'global', above: 'above the repo', repo: 'repo', folder: 'folder' }
+    const layerOf = (f: Layer) => LAYER[f.layer ?? (f.path.includes('/.claude/') ? 'global' : 'folder')] ?? 'folder'
+    // One drawing may hold a hundred thousand characters; a layer is shown up
+    // to a third of that, and says when there is more.
+    const SHOWN = 30_000
+    const textOf = (f: Layer) => (all[f.path]?.text ?? '').replace(/\s+$/, '')
+
+    // How far through the layers the window is. The pane reports where its
+    // window starts and how tall it is, not how tall the drawing is, so the
+    // drawing's height is counted here: a row for each line, more where a
+    // line is wider than the card. It is close, not exact — markdown has its
+    // own ideas about blank lines — and is shown as a whole percentage.
+    const cardCols = Math.max(20, (isWide ? across - RAIL - 3 : across) - 4)
+    const rowsOf = (text: string) => text.split('\n').reduce((n, line) => n + Math.max(1, Math.ceil(line.length / cardCols)), 0)
+    const above = isWide ? 4 : (isTerminal ? 2 : 1) + (used !== null ? 1 : 0) + 3 + (hasBrowser ? 1 : 0) + 4
+    const starts: number[] = []
+    let drawn = above
+    for (const f of files) {
+      starts.push(drawn)
+      drawn += 2 + rowsOf(textOf(f).slice(0, SHOWN)) + (all[f.path]?.note !== undefined ? 1 : 0)
+    }
+    const tall = drawn + 4 + (isWide ? 0 : 2)
+    const offset = e.props.scroll.offset
+    const viewed = tall <= e.props.scroll.bodyRows ? 100 : Math.max(1, Math.min(100, Math.round(((offset + e.props.scroll.bodyRows) / tall) * 100)))
+    const fileTokens = files.reduce((n, f) => n + (sizeOf(f.path) ?? 0), 0)
+    const progress = `${viewed}% viewed${fileTokens > 0 && used?.tokens !== undefined ? ` · ${tokens(fileTokens)} of ${tokens(used.tokens)}` : ''}`
+    // The layer the window is on: the one `e` edits.
+    const inView = Math.max(0, starts.reduce((last, row, i) => (row <= offset + 2 ? i : last), files.length > 0 && offset === 0 ? files.length - 1 : 0))
+
+    const editorRows = Math.max(8, (isWide ? cardRows : e.props.scroll.bodyRows) - (isWide ? 8 : above + 7))
     const contextBody = () =>
-      editing !== null ? (
+      editing !== undefined ? (
         <Box flexDirection="column">
           <Text bold wrap="truncate-end">
             {editing.label}
@@ -1187,17 +1682,37 @@ export const register: Register = on => {
           {editing.isTooLong === true ? (
             quiet(`${count(editing.text.split('\n').length, 'line')}: too long to edit in a field here`)
           ) : (
-            <Input
-              key="editor"
-              rows={editorRows}
-              value={drafts.get(editing.path) ?? editing.text}
-              submitLabel="save"
-              autoFocus
-              onInput={value => {
-                drafts.set(editing.path, value)
-              }}
-              onSubmit={value => save($, editing.path, value)}
-            />
+            hasEditor && 'Client' in table ? (
+              // hstack's own editor: see editor.tsx for why the surface's
+              // text field is not used where this can be.
+              <table.Client
+                key="editor"
+                module="./editor.tsx"
+                height={editorRows}
+                autoFocus
+                props={{
+                  path: editing.path,
+                  text: editing.text,
+                  loaded: editing.loaded ?? 0,
+                  saved: editing.saved ?? 0,
+                  columns: cardCols,
+                  rows: editorRows,
+                  ...(drafts.has(editing.path) && drafts.get(editing.path) !== editing.text ? { draft: drafts.get(editing.path) } : {}),
+                }}
+              />
+            ) : (
+              <Input
+                key={`editor-${editing.gen ?? 0}`}
+                rows={editorRows}
+                value={drafts.get(editing.path) ?? editing.text}
+                submitLabel="save"
+                autoFocus
+                onInput={value => {
+                  drafts.set(editing.path, value)
+                }}
+                onSubmit={value => saved($, editing.path, value)}
+              />
+            )
           )}
           {editing.note !== undefined && (
             <Text color={editing.isProblem === true ? 'error' : undefined} dimColor={editing.isProblem !== true}>
@@ -1207,19 +1722,79 @@ export const register: Register = on => {
           {/* The field says for itself what Enter and a new line are. What it
               cannot say is how to leave it: a letter typed here is typed, and
               Escape gives the keys back to the prompt, so Tab is the way out. */}
-          {editing.isTooLong !== true && quiet('tab leaves the field, for the two below')}
+          {editing.isTooLong !== true && !hasEditor && quiet('tab leaves the field, for the buttons below')}
+          {/* Docked, the surface gives an editor the keys on a click and on nothing else. */}
+          {editing.isTooLong !== true && hasEditor && !isWide && quiet('click in the text to type')}
+          {/* No letter keys here: with the editor open, a letter is a letter. */}
           <Box flexDirection="row" gap={2}>
-            <Button key="files" hotkey="b" label="files" plain dimColor onPress={() => shut($)} />
+            {(editing.isTooLong === true || !hasEditor) && <Button key="files" label="done" plain dimColor onPress={() => shut($)} />}
+            {editing.before !== undefined && <Button key="undo" label="undo the save" plain dimColor onPress={() => undo($, editing.path)} />}
             <Button key="open-file" label="open in your own editor ↗" plain dimColor onPress={() => openFile($, editing.path)} />
           </Box>
         </Box>
       ) : (
         <Box flexDirection="column">
-          {files.length === 0 && quiet('no CLAUDE.md or AGENTS.md here')}
-          {files.map((f, i) => (
-            <Button key={`file-${i}`} label={f.label} plain onPress={() => edit($, f)} />
-          ))}
-          {files.length > 0 && quiet('press one to edit it here')}
+          {/* The conversation first, where it is Claude's to edit: of all the
+              layers it is the one that moves while one watches. */}
+          {held.isOn && liveBody()}
+          {files.length === 0 && quiet('no CLAUDE.md here')}
+          {/* The layers by name: a press brings one to the top of the window. */}
+          {files.length > 1 && (
+            <Box flexDirection="row" flexWrap="wrap" columnGap={3}>
+              {files.map((f, i) => (
+                <Button key={`file-${i}`} plain dimColor onPress={() => jump($, `layer-${i}`)}>
+                  {layerOf(f)}
+                </Button>
+              ))}
+            </Box>
+          )}
+          {files.map((f, i) => {
+            const held = all[f.path]
+            const text = textOf(f)
+            const size = sizeOf(f.path)
+            return (
+              <Box flexDirection="column">
+                {/* The way in sits beside the name, not at the row's far end:
+                    that corner is where the note of how far one has read is
+                    pinned, and the first version drew one over the other. */}
+                <Box key={`layer-${i}`} flexDirection="row" gap={2} marginTop={1}>
+                  <Box flexShrink={0}>
+                    <Text bold>{layerOf(f)}</Text>
+                    <Text dimColor>{`  ${f.label}${size !== undefined ? `  ${tokens(size)}` : ''}`}</Text>
+                  </Box>
+                  {held !== undefined && !(held.isProblem === true && held.text === '') && (
+                    <Box flexShrink={0}>
+                      <Button key={`edit-${i}`} label="edit" plain dimColor onPress={() => edit($, f)} {...(i === inView ? { hotkey: 'e' } : {})} />
+                    </Box>
+                  )}
+                </Box>
+                {held === undefined && quiet('reading…')}
+                {held !== undefined && held.isProblem === true && held.text === '' && <Text color="error">{held.note ?? 'This file could not be read.'}</Text>}
+                {held !== undefined && text === '' && held.isProblem !== true && quiet('This file is empty.')}
+                {held !== undefined && text !== '' && <table.Markdown key={`contents-${i}`} text={text.slice(0, SHOWN)} />}
+                {held !== undefined && text.length > SHOWN && quiet('… the rest is in the editor')}
+                {held !== undefined && held.note !== undefined && (text !== '' || held.before !== undefined) && (
+                  <Box flexDirection="row" gap={2}>
+                    <Text color={held.isProblem === true ? 'error' : undefined} dimColor={held.isProblem !== true}>
+                      {held.note}
+                    </Text>
+                    {held.before !== undefined && <Button key={`undo-${i}`} label="undo the save" plain dimColor onPress={() => undo($, f.path)} />}
+                  </Box>
+                )}
+              </Box>
+            )
+          })}
+          {/* What else is in Claude's context besides these files: the parts
+              of the window, as /context names them. */}
+          {used !== null && used.parts !== undefined && used.parts.length > 0 && (
+            <Box marginTop={1}>
+              <Text dimColor wrap="wrap">
+                in the window: {used.parts.map(part => `${part.name.toLowerCase()} ${tokens(part.tokens)}`).join(', ')}
+              </Text>
+            </Box>
+          )}
+          {/* Off, it is one quiet line at the end: how to ask for it. */}
+          {!held.isOn && liveBody()}
         </Box>
       )
 
@@ -1321,8 +1896,6 @@ export const register: Register = on => {
     // A level, not a task heading for done, so it is drawn from characters
     // rather than as a progress element. It takes colour only when it is
     // worth acting on: amber from three quarters, red from nine tenths.
-    const used = await read($, usage)
-    const tokens = (n: number) => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(n % 1_000_000 === 0 ? 0 : 1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n))
     const figures = used === null ? '' : ` ${used.percent}%${used.tokens !== undefined && e.props.bodyColumns >= 44 ? ` · ${tokens(used.tokens)} of ${tokens(used.window)}` : ''}`
     // With the whole window the verdict shares the bar's row, at its right.
     const verdictRoom = isWide && overall !== '' ? overall.length + 3 : 0
@@ -1372,13 +1945,18 @@ export const register: Register = on => {
         borderStyle="round"
         borderDimColor
         paddingX={1}
-        {...(isWide ? { flexGrow: 1, height: cardRows } : { marginTop: 1 })}
+        {...(isWide ? { flexGrow: 1, minHeight: cardRows } : { marginTop: 1 })}
       >
         <Box flexDirection="row" gap={2}>
           <Box flexShrink={0}>
             <Text bold>{NAMES[stage]}</Text>
           </Box>
           <Box flexGrow={1}>{quiet(ABOUT[stage])}</Box>
+          {stage === 'context' && editing === undefined && files.length > 0 && offset === 0 && (
+            <Box flexShrink={0}>
+              <Text dimColor>{progress}</Text>
+            </Box>
+          )}
         </Box>
         {stage === 'context' && contextBody()}
         {stage === 'checks' && checksBody()}
@@ -1390,6 +1968,11 @@ export const register: Register = on => {
     if (isWide) {
       return (
         <Box flexDirection="column">
+        {shown === 'context' && editing === undefined && files.length > 0 && offset > 0 && (
+          <Box position="absolute" top={offset} right={0}>
+            <Text inverse>{` ${progress} `}</Text>
+          </Box>
+        )}
           <Box flexDirection="row" gap={3}>
             <Box flexGrow={1}>{contextBar}</Box>
             {overall !== '' && <Box flexShrink={0}>{verdictText}</Box>}
@@ -1408,6 +1991,11 @@ export const register: Register = on => {
     // ── docked, or the window too narrow to divide: one column
     return (
       <Box flexDirection="column">
+        {shown === 'context' && editing === undefined && files.length > 0 && offset > 0 && (
+          <Box position="absolute" top={offset} right={0}>
+            <Text inverse>{` ${progress} `}</Text>
+          </Box>
+        )}
         {/* A docked terminal pane has no title bar of its own to say this in;
             the whole window does, and says how to leave it too. */}
         {isTerminal && (

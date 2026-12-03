@@ -7,7 +7,7 @@ Tan's setup: nothing is trusted because prose says so.
 It was worked out inside one real project first (eight pull requests, five
 components) and then rebuilt here from scratch to work in any repository.
 
-## What is built — v0.4.0
+## What is built — v0.5.0
 
 | Part | Where | What it is |
 |---|---|---|
@@ -18,7 +18,9 @@ components) and then rebuilt here from scratch to work in any repository.
 | Fixture | `templates/` | the three-channel Playwright fixture, and a self-test for it |
 | Journeys | `lib/pw-reporter.cjs`, `lib/journey.mjs` | a Playwright run as tests and steps, for the pane |
 | Words | `lib/words.mjs` | a line of a test as a person would say it |
-| Viewer | `lib/view.mjs` | a journey as one self-contained page: every step with its real screen |
+| Viewer | `lib/view.mjs`, `lib/serve.mjs` | the journeys as a live page, served to this machine only: every step with its real screen |
+| Editor | `hooks/editor.tsx` | an editor of hstack's own, drawn in the pane, for the files Claude works under |
+| Live context | `hooks/context.ts`, `hooks/live.ts`, `lib/live.mjs` | the conversation as a file Claude may edit, after Context Language Models |
 
 0.2.0 added the last row and redrew the pane as the five stages the whole
 thing started from — briefing, map, pre-flight, clicker, proof — always on
@@ -45,7 +47,62 @@ journey that ran and failed, but asks for one only where a project sets
 `"proof": "required"`. The person's reasoning: a journey is worth running
 after a medium or hard task, not after every edit.
 
+0.5.0 is what came of using it for a day. It is off until asked for:
+installed, it no longer starts with every session, only where `/hstack` is
+typed. The editor became one of hstack's own, because the surface's text
+field collapsed on long lines and saved on Enter — which is how a person's
+global CLAUDE.md was emptied. The viewer stopped being a file written when
+asked for and became a page that is served and follows the journeys as they
+run. And the Context stage gained its last layer, the conversation itself,
+as a file Claude may edit: live context.
+
 ## Decisions, and why
+
+**Off until asked for.** hstack used to work on every session it was
+installed in: its workflow in Claude's instructions, a snapshot at each
+prompt, the gate at each stop. The person it was built for did not want a
+tool working on a session they had not asked it into. So the mod registers
+its command and nothing else, and the command hooks look for a mark that
+only `/hstack` writes, by session.
+
+**An editor of its own, with the window.** The surface's text field is a
+prompt box: Enter submits, a submitted field is emptied, a long line
+collapses the rest. The editor is a drawing module instead — wrapped lines,
+a cursor, `ctrl+s`. A docked pane cannot be given the keys for such a
+module: the surface hands them over on a click in it and on nothing else,
+and what is typed before that click goes to the prompt box, where Enter
+sends it to Claude. So editing takes the whole window, where the keys can
+be asked for, and gives it back when done.
+
+**The page is served, not written.** A file opened from disk was out of date
+as soon as the next journey ran. A server can say when there is something
+new. It is as small as that allows: `127.0.0.1` only, a random token in every
+address, the `Host` header checked, pictures served by a name the server
+made up and never by a path, nothing written but `stop`, gone half an hour
+after the last page closes — and back at the same address, so that a tab
+left open carries on.
+
+**Live context takes hold where the engine allows.** In the paper's harness
+an edit to the mirror is the context of the very next request. Claude Code
+sends each request from its own transcript, and a plugin may replace that
+transcript in one place: a compaction, which it may start only as a turn
+ends. Tried, to be sure: started from a command it is refused; started from
+a timer it runs, but the plugin's own hook is not asked and the engine's
+summarizer rewrites the whole conversation. So an edit is accepted when it
+is made, shown in the mirror from then on, and handed over as the turn
+ends — or, if the engine reaches its own threshold first, stands in for the
+summary it would have written.
+
+**Validity is hstack's; strategy is Claude's.** After pi-clm: an edit is
+never refused for what it keeps or drops, only made legal — tool calls kept
+in whole pairs, the request in hand pinned, a context that would open on the
+assistant given a line before it — and held to a size gate. What to keep is
+the model's call, and every edit is on screen.
+
+**Written for this host, from the MIT port.** The paper's research code is
+CC BY-NC, which a plugin people use at work cannot carry. The method is
+the paper's; the design followed is pi-clm's, which is MIT; the code is
+hstack's own. `NOTICE` says so.
 
 **Derive, don't configure.** Checks come from `package.json`, `go.mod`,
 `Cargo.toml`, `pyproject.toml` and a Makefile. `.hstack.json` is for what cannot
@@ -93,8 +150,9 @@ lists them instead.
 
 ## Verified, and how
 
-- 149 engine tests, 33 pane tests on four surfaces and 9 fixture tests in a
-  real browser — all five of hstack's own checks, run with `hstack check --all`
+- 161 engine tests (one of them the viewer's page in a real browser), 60
+  pane tests and 9 fixture tests in a real browser — all of hstack's own
+  checks, run with `hstack check --all`
 - `claude plugin validate .` passes; the pane type-checks with `tsc -p .`
 - a Turborepo monorepo with two Go modules: 14 checks derived with no
   configuration; a real type error blocks
@@ -147,8 +205,46 @@ lists them instead.
   new button with a new endpoint — Claude ran the checks, wrote a journey for
   it in the project's own test directory, ran it and the existing one, checked
   again and reported, with no permission prompt in either
+- the Context card with the mouse, in a live session on a scratch project:
+  the layers listed and an AGENTS.md beside them left out; the wheel and Page
+  Down scrolling the pane with the note reading 52% and then 100% viewed; a
+  layer's name bringing it to the top; `edit` clicked and a line typed
+  landing in the field; Enter on an unchanged field saving nothing and
+  leaving the file's text in it; a typed line saved, the copy kept being the
+  file as it was, and undo restoring it byte for byte
 - a real project's credential-free Playwright tests through the reporter, after
   finding that `CI=1` made that project's suite refuse a running dev server
+- off until asked for, in a live session: no pane and no session mark before
+  `/hstack`, both after
+- the editor in a live terminal, on a copy of a file whose long lines had
+  collapsed the old field: the whole file shown wrapped; `edit` pressed with
+  the mouse taking the window, and keys typed at once — with no click in
+  the text — moving the cursor and landing in the file's text, where before
+  they went to the prompt box and were sent to Claude; Enter a new line,
+  `ctrl+s` saving, the copy kept, undo restoring the file byte for byte,
+  `done` returning the pane to its dock
+- the live viewer against a real run: every address refused but its own
+  (wrong token, no token, another host name, a path where a picture's name
+  goes, a write); a page left open in a headless browser going from a passed
+  journey to a running one — its steps appearing as they ran — to the
+  failed one at its failing step, with nothing pressed; the server stopped
+  and started again at the same address, the open page saying `Not
+  connected` and then `Live` without being reloaded; `v` and a step pressed
+  in a live pane handing the live address to a stand-in opener
+- live context in live sessions, permission mode default: a 29 KB tool
+  result in the context; asked to compact, Claude listed the turns and
+  replaced the call and its output with one line through `hstack ctx
+  collapse`, with no prompt for it; the result read `edit accepted — ~7.4k →
+  ~225 tokens`; when the turn ended the transcript on screen was the edited
+  one, the mirror went from 29 KB to 1.7 KB, and asked what line 217 had
+  said Claude answered `not in my context`; a note added by hand in the
+  pane's editor was accepted, applied at the end of the next turn, and
+  followed in the turn after
+- the three things live context rests on, each tried in a throwaway mod
+  before anything was built on it: a plugin's compaction answered by its own
+  hook, with messages kept by handle and messages written new, replaces what
+  the model sees; a tool result can carry a line the model reads; a write to
+  one named file can be approved without a prompt
 
 ## Not verified
 
@@ -157,12 +253,21 @@ lists them instead.
 - a Claude Code too old to load mods
 - the pane staying closed after the person closes it — the test kit cannot
   raise a person's close
-- a mouse click on a stage, a step or a file (pressed from the keyboard in a
-  live terminal, and in tests): whether a click hands the pane the keys, so
-  that a file clicked open can be typed into at once, is not known
-- a save refused because the file changed underneath, outside tests
+- live context where the engine compacts by itself mid-turn: the hook's
+  answer there is tested, the engine reaching its threshold in a real session
+  was not waited for
+- live context over a long session: how well a model chooses what to keep
+  was not measured, only that what it chooses is what it then reads
+- the reminders at 50%, 75% and 90% in a live session (tested; no session
+  was run that far)
+- the viewer's screens while a journey is still running: they arrive when it
+  ends, since the film is handed over as an attachment
+- a save refused because the file changed underneath, or because it would
+  empty the file, outside tests
+- the layers in the whole-window layout, outside tests
 - the viewer opened by the real `open` into a real browser from the pane (the
-  page was loaded in a headless one), and on Linux and Windows at all
+  page was loaded in a headless one, and the opener stood in for), and on
+  Linux and Windows at all
 - the film in a browser other than Chromium (there is none there, by design:
   the final screen is shown) and on a journey long enough to thin its frames
 - journeys on a Playwright older than 1.63
@@ -181,3 +286,10 @@ lists them instead.
    the pointer and arrow keys; `Svg` on the desktop app
 6. The film needs the fixture's `Film`: a project that copied the fixture
    before it had one shows the final screen only until it copies that part
+7. Live context applies between turns. If Claude Code comes to let a plugin
+   rewrite the messages of the next request, an edit can take hold at once,
+   as in the paper; until then a long turn waits for its end or the window
+8. A person's edit to the conversation between turns takes hold at the end
+   of the next turn, for the same reason
+9. `hstack prove` could say when a project's Playwright config starts no
+   server, and an install could compare the derived checks with what CI runs

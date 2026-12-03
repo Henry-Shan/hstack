@@ -168,10 +168,17 @@ hstack                                           verified
   scrambled. Both were fair: a cell is two colours and a 2×2 pattern, and how
   a block character is drawn — its width, its seams, whether the font has it
   — is each terminal's own affair. A browser shows pictures. So `v` in the
-  Verify card, or a press on any step, writes the journey as one page and
-  opens it: the real screen at each step, at its real size. The page is one
-  self-contained file beside hstack's other state: it fetches nothing, and
-  outlives the screenshots it was made from.
+  Verify card, or a press on any step, opens the journeys as a page: the
+  real screen at each step, at its real size.
+- **The page is live.** It was first one file, written when asked for and
+  opened from disk; the person called that lame, and it was: out of date as
+  soon as the next journey ran, at an address beginning `file://`. It is now
+  served to this machine only, and follows the work — a page left open shows
+  the next run as it happens, its steps as they run, and goes by itself to
+  whatever failed. It moves only when nobody is reading: someone who has
+  picked a step is left on it until the next run begins. A dot and a few
+  words say whether it is connected and when it last heard anything, because
+  a page that might be stale has to say whether it is.
 - **Each step has a frame.** The fixture asks the browser for a frame
   whenever the picture changes, at the page's own size; the engine gives each
   step the last frame before the next step began, because a click's result is
@@ -198,18 +205,61 @@ hstack                                           verified
   the card fills the rest to the bottom edge, its contents sized to that
   room. There is always a stage in the card there: an empty window is not a
   state worth having. A window too narrow to divide is drawn as the dock is.
-- **A file is edited where it is listed.** The Context card listed the
-  instruction files and sent the person to another program to change one.
-  Pressed, a file now opens in the card in a text field, and the keys go to
-  it at once — the first live run showed why that has to be said: the focus
-  stayed on a row that was no longer there, and the first letter typed went
-  to the prompt and took the pane out of the whole window with it. Enter
-  saves, as Enter does in a field, and the field says so itself. A save is
-  conditional on the version that was read, so it cannot silently undo what
-  Claude or another editor wrote meanwhile. Someone typing keeps the card:
-  a new turn or a failing check lights the rows above and leaves the text
-  alone. A letter typed in a field is typed, and Escape hands the keys back
-  to the prompt, so Tab is the way from the field to the buttons under it.
+- **The Context card is every CLAUDE.md layer, whole.** It first listed the
+  files' names; then showed one file, cut off after eighteen lines, which
+  could be neither read to the end nor scrolled. Now each layer — the
+  person's own, any above the repository, the repository's, the folder's —
+  is drawn in full, outermost first, as markdown. An `AGENTS.md` is not
+  shown: the person it was built for asked for Claude's files and no others.
+- **The pane's own scrolling is the scrolling.** A drawing taller than its
+  window is moved by the wheel and by Page Up and Page Down, by the engine;
+  the render hook is asked again with where the window stands. So nothing is
+  paged by hand, and a note is pinned at the window's top right — an
+  absolutely placed row at the window's offset — saying how far through one
+  is, and how much of the context window the layers are. The engine reports
+  the window's start and height, not the drawing's height, so that is counted
+  here from the lines and the card's width: close, not exact. The way into
+  the editor sits beside each layer's name and not at the row's far end,
+  because that corner is the note's.
+- **The editor is hstack's own.** The surface's text field is a prompt box
+  drawn elsewhere: Enter submits it, a submitted field is emptied and given
+  its `value` again only when the value has changed, and a file with long
+  lines collapses to one truncated line over a blank box. The first of those
+  made Enter a save; the second left an empty field over a file that was
+  not, so that the next Enter saved the emptiness — a person's global
+  CLAUDE.md was lost that way, and restored only because a session still
+  held its text; the third is what "when I click edit it shrinks to nothing"
+  was. So the editor is a drawing module: lines wrapped to the card, a
+  cursor, the keys an editor has, Enter a new line, `ctrl+s` to save. Where
+  a surface cannot run one, the field is still used, drawn under a new
+  address after every Enter.
+- **Typing has to reach the editor, so editing takes the window.** `edit`,
+  pressed with the mouse, left every letter going to the prompt box — and
+  Enter there sent what was typed to Claude. A docked pane cannot be given
+  the keys for a drawing module: the surface hands them over on a click in
+  it and on nothing else. A pane with the whole window can ask. So `edit`
+  takes the window, the keys go to the editor at once, and `done` gives the
+  window back; Escape leaves sooner, with the editor still open in the
+  dock, where a line says a click in the text takes the keys.
+- **Saving is careful.** Nothing is written if nothing changed. A text that
+  would empty a file, or cut more than half of it, is refused once. A copy
+  of the file as it stands is kept before any write — outside the file's own
+  folder, so it is never committed — and without the copy there is no write.
+  One press undoes a save. And a save lands only at the version that was
+  read, so it cannot silently undo what Claude or another editor wrote. The
+  window's other parts are listed under the layers as `/context` names them;
+  a breakdown that cannot be had leaves the bar, which the first live run
+  showed it must.
+- **The conversation is the last layer, and the one that moves.** With live
+  context on, the Context card opens on it: how many turns, how big, and one
+  sentence for the last edit — who made it, from what size to what, and
+  whether it is the conversation yet. Under that, the turns, newest last,
+  each a line: its number, whose it is, its size, how it begins. A turn that
+  is no longer what was said but what was kept of it — a note written in a
+  message's place — carries a `✎`. That mark is the feature: it is where the
+  context stopped being a record and became something edited, and a person
+  should be able to see every such place. Off, it is one quiet line at the
+  end of the card saying how to ask for it.
 - **The context window is a bar under the title.** A level, not a task
   heading for done, so it is drawn from line characters, heavy for used and
   light for free, with the percentage and the tokens where there is room.

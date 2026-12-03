@@ -12,10 +12,16 @@ const BIN = join(dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'hstack')
 
 // Run as a person would, outside any session — unless a test says which
 // session it is, as Claude's own shell does through CLAUDE_CODE_SESSION_ID.
+// hstack's own folder, for these tests alone, with the session most of them
+// run as already switched on: what a session that never asked for hstack gets
+// is tested by name, further down.
+const OWN = realpathSync(mkdtempSync(join(tmpdir(), 'hstack-own-')));
+spawnSync(process.execPath, [BIN, 'on', '--session', 's1'], { env: { ...process.env, HSTACK_HOME: OWN } });
+
 function hstack(cwd, args, input, session = '') {
   const r = spawnSync(process.execPath, [BIN, ...args], {
     cwd, encoding: 'utf8', input: input === undefined ? '' : JSON.stringify(input),
-    env: { ...process.env, CLAUDE_CODE_SESSION_ID: session },
+    env: { ...process.env, CLAUDE_CODE_SESSION_ID: session, HSTACK_HOME: OWN },
   });
   return { code: r.status, out: r.stdout, err: r.stderr };
 }
@@ -134,7 +140,7 @@ test('two gates at once for one stop run the checks once', async () => {
   hstack(root, ['snapshot'], hook(root));
   write(root, { 'src/a.js': '// BAD\n' });
   const start = (args) => new Promise((done) => {
-    const child = spawn(process.execPath, [BIN, ...args], { cwd: root, stdio: ['pipe', 'pipe', 'inherit'] });
+    const child = spawn(process.execPath, [BIN, ...args], { cwd: root, stdio: ['pipe', 'pipe', 'inherit'], env: { ...process.env, HSTACK_HOME: OWN } });
     let out = '';
     child.stdout.on('data', (d) => { out += d; });
     child.on('close', () => done(out));
@@ -169,10 +175,14 @@ test('session-start prints nothing, and arms Playwright only through a copy that
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'hstack-env-')));
   const envFile = join(dir, 'env.sh');
   const dataDir = join(dir, 'data');
-  const r = spawnSync(process.execPath, [BIN, 'session-start'], {
-    cwd: dir, encoding: 'utf8', input: '{}',
-    env: { ...process.env, CLAUDE_ENV_FILE: envFile, CLAUDE_PLUGIN_DATA: dataDir, PW_TEST_REPORTER: '' },
+  const start = (session) => spawnSync(process.execPath, [BIN, 'session-start'], {
+    cwd: dir, encoding: 'utf8', input: JSON.stringify({ session_id: session }),
+    env: { ...process.env, CLAUDE_ENV_FILE: envFile, CLAUDE_PLUGIN_DATA: dataDir, PW_TEST_REPORTER: '', HSTACK_HOME: OWN },
   });
+  // A session that has not asked for hstack is left as it was: nothing armed.
+  assert.deepEqual([start('never-asked').status, existsSync(envFile)], [0, false]);
+  // One that asked before, being resumed, is set up again.
+  const r = start('s1');
   assert.deepEqual([r.status, r.stdout], [0, ''], 'SessionStart output would be fed to Claude');
   const line = readFileSync(envFile, 'utf8');
   assert.match(line, /^\[ -f '.*pw-reporter\.cjs' \] && \[ -z "\$\{PW_TEST_REPORTER:-\}" \] && export PW_TEST_REPORTER='.*data\/pw-reporter\.cjs'\n$/);
@@ -229,12 +239,28 @@ test('--version prints the version, as `version` does', () => {
   assert.equal(flag.out, hstack(root, ['version']).out);
 });
 
-test('project names the instruction files in force: the person\'s own, and each one above', () => {
+test('project names the CLAUDE.md layers in force, outermost first, and nothing written for another tool', () => {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'hstack-home-')));
-  write(home, { '.claude/CLAUDE.md': 'mine', 'AGENTS.md': 'above', 'work/app/CLAUDE.md': 'project', 'work/app/src/x.js': '1' });
-  const r = spawnSync(process.execPath, [BIN, 'project'], { cwd: join(home, 'work/app'), encoding: 'utf8', env: { ...process.env, HOME: home } });
-  const labels = JSON.parse(r.stdout).instructions.map((i) => i.label);
-  assert.deepEqual(labels, ['~/.claude/CLAUDE.md', '~/AGENTS.md', 'CLAUDE.md']);
+  write(home, {
+    '.claude/CLAUDE.md': 'mine', 'AGENTS.md': 'for another tool', 'CLAUDE.md': 'above',
+    'work/app/CLAUDE.md': 'project', 'work/app/AGENTS.md': 'for another tool', 'work/app/CLAUDE.local.md': 'mine, here',
+    'work/app/apps/web/CLAUDE.md': 'nested', 'work/app/apps/web/src/x.js': '1',
+  });
+  const app = join(home, 'work/app');
+  spawnSync('git', ['init', '-q'], { cwd: app });
+  const r = spawnSync(process.execPath, [BIN, 'project'], { cwd: join(app, 'apps/web'), encoding: 'utf8', env: { ...process.env, HOME: home } });
+  const layers = JSON.parse(r.stdout).instructions.map((i) => [i.layer, i.label]);
+  assert.deepEqual(layers, [
+    ['global', '~/.claude/CLAUDE.md'],
+    ['above', '~/CLAUDE.md'],
+    ['repo', '~/work/app/CLAUDE.md'],
+    ['repo', '~/work/app/CLAUDE.local.md'],
+    ['folder', 'CLAUDE.md'],
+  ]);
+
+  // Outside any repository, the directory worked in is the project.
+  const bare = spawnSync(process.execPath, [BIN, 'project'], { cwd: home, encoding: 'utf8', env: { ...process.env, HOME: home } });
+  assert.deepEqual(JSON.parse(bare.stdout).instructions.map((i) => [i.layer, i.label]), [['global', '.claude/CLAUDE.md'], ['repo', 'CLAUDE.md']]);
 });
 
 test('project carries the last run, and says whether the tree has changed since', () => {
@@ -328,7 +354,7 @@ test('outside a session, or asked for the branch, verify is what it always was',
 
 // ─────────────────────────────────────── approving its own commands, only
 
-const ask = (root, command, tool = 'Bash') => hstack(root, ['allow'], { tool_name: tool, tool_input: { command }, cwd: root, hook_event_name: 'PreToolUse' }).out.trim();
+const ask = (root, command, tool = 'Bash') => hstack(root, ['allow'], { tool_name: tool, tool_input: { command }, cwd: root, hook_event_name: 'PreToolUse', session_id: 's1' }).out.trim();
 
 test("hstack approves its own workflow commands, so the workflow does not stop to ask", () => {
   const { root } = gated();
@@ -442,28 +468,49 @@ test('`check` is the command; `verify`, its first name, does the same thing', ()
 
 // ─────────────────────────────────────── the screens, as a page
 
-test('`hstack view` writes the last journeys as one page, outside the working tree', () => {
+test('`hstack view` serves the journeys as a live page, from one viewer per checkout, and writes nothing into the project', async (t) => {
   const root = withPlaywright();
-  // Nothing has run: there is nothing to show, and it says so.
-  const none = hstack(root, ['view']);
-  assert.deepEqual([none.code, none.out.trim()], [1, 'no journey has run here yet']);
+  t.after(() => hstack(root, ['view', '--stop']));
+  // Nothing has run yet: there is still a page, which will show the first
+  // journey when one does. A viewer is started for it, and left running.
+  const first = hstack(root, ['view', '--json']);
+  assert.equal(first.code, 0);
+  const up = JSON.parse(first.out);
+  assert.match(up.url, /^http:\/\/127\.0\.0\.1:\d+\/[0-9a-f]{32}\/$/);
+  assert.equal(up.started, true);
+  assert.deepEqual((await (await fetch(`${up.url}data`)).json()).tests, []);
 
+  // A journey runs: the same page has it, with nothing started or written anew.
   assert.equal(hstack(root, ['prove', 'e2e/button.spec.ts']).code, 0);
-  const made = hstack(root, ['view', '--json', '--step', '1']);
-  assert.equal(made.code, 0);
-  const { path, tests } = JSON.parse(made.out);
-  assert.equal(tests, 1);
-  // Beside hstack's other state: not a file the project has to ignore.
-  assert.equal(path, join(realpathSync(root), '.git', 'hstack', 'view.html'));
-  assert.equal(spawnSync('git', ['status', '--porcelain'], { cwd: root, encoding: 'utf8' }).stdout.includes('view.html'), false);
-  const html = readFileSync(path, 'utf8');
-  assert.match(html, /<title>the button saves/);
-  const data = JSON.parse(/<script type="application\/json" id="data">([\s\S]*?)<\/script>/.exec(html)[1]);
-  assert.deepEqual([data.tests[0].steps[0].words, data.start], ['POST /api/items → 201', { test: 0, step: 1 }]);
+  const data = await (await fetch(`${up.url}data`)).json();
+  assert.deepEqual([data.title.startsWith('hstack-'), data.tests.length, data.tests[0].steps[0].words], [true, 1, 'POST /api/items → 201']);
+  assert.match(data.tests[0].title, /^the button saves/);
+
+  // Asked again — for a journey and a step, as the pane asks: the viewer
+  // that is running, at that place.
+  const again = JSON.parse(hstack(root, ['view', '--json', '--test', 'a', '--step', '1']).out);
+  assert.deepEqual([again.url, again.pid, again.started], [`${up.url}#a/1`, up.pid, false]);
+  assert.equal(hstack(root, ['view']).out.trim(), up.url);
+
+  // Its address is kept beside hstack's other state: not in the working tree.
+  assert.equal(existsSync(join(realpathSync(root), '.git', 'hstack', 'viewer.json')), true);
+  assert.equal(spawnSync('git', ['status', '--porcelain'], { cwd: root, encoding: 'utf8' }).stdout, '');
+
+  // Stopped when asked; the next one is at the address the last one had.
+  assert.equal(hstack(root, ['view', '--stop']).out.trim(), 'the viewer is stopped');
+  await assert.rejects(fetch(`${up.url}data`, { signal: AbortSignal.timeout(1000) }));
+  assert.equal(hstack(root, ['view', '--stop']).out.trim(), 'no viewer was running here');
+  const next = JSON.parse(hstack(root, ['view', '--json']).out);
+  assert.deepEqual([next.url, next.started, next.pid !== up.pid], [up.url, true, true]);
+
+  // Outside a repository there are no journeys to serve.
+  const nowhere = realpathSync(mkdtempSync(join(tmpdir(), 'hstack-nowhere-')));
+  assert.deepEqual([hstack(nowhere, ['view']).code, hstack(nowhere, ['view']).out.trim()], [1, 'not a git repository: hstack keeps no journeys here']);
 });
 
-test('`hstack view --open` hands the page to the system\'s opener', { skip: process.platform === 'win32' }, async () => {
+test('`hstack view --open` hands the page\'s address to the system\'s opener', { skip: process.platform === 'win32' }, async (t) => {
   const root = withPlaywright();
+  t.after(() => hstack(root, ['view', '--stop']));
   assert.equal(hstack(root, ['prove', 'e2e/button.spec.ts']).code, 0);
   // A stand-in for `open` and `xdg-open` first on PATH: what was asked to be
   // opened is written down, and no browser is started by a test.
@@ -473,11 +520,70 @@ test('`hstack view --open` hands the page to the system\'s opener', { skip: proc
     writeFileSync(join(bin, name), `#!/bin/sh\nprintf '%s' "$1" > "${asked}"\n`);
     chmodSync(join(bin, name), 0o755);
   }
-  const r = spawnSync(process.execPath, [BIN, 'view', '--open'], { cwd: root, encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } });
+  const r = spawnSync(process.execPath, [BIN, 'view', '--open', '--test', 'a', '--step', '1'], { cwd: root, encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } });
   assert.equal(r.status, 0);
-  const page = join(realpathSync(root), '.git', 'hstack', 'view.html');
-  assert.equal(r.stdout.trim(), page);
+  assert.match(r.stdout.trim(), /^http:\/\/127\.0\.0\.1:\d+\/[0-9a-f]{32}\/#a\/1$/);
   // The opener is started and not waited for: give it a moment to write.
   for (let i = 0; i < 50 && !existsSync(asked); i += 1) await new Promise((done) => setTimeout(done, 40));
-  assert.equal(readFileSync(asked, 'utf8'), page);
+  assert.equal(readFileSync(asked, 'utf8'), r.stdout.trim());
+});
+
+// ─────────────────────────────────────── a copy, before a file is changed
+
+test('`hstack keep` copies a file as it stands, outside the file\'s own folder, and keeps the last twenty', () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'hstack-home-')));
+  write(home, { '.claude/CLAUDE.md': 'Lead with the answer.\n' });
+  const file = join(home, '.claude/CLAUDE.md');
+  const run = () => spawnSync(process.execPath, [BIN, 'keep', file], { cwd: home, encoding: 'utf8', env: { ...process.env, HOME: home, HSTACK_BACKUPS: '' } });
+  const first = run();
+  assert.equal(first.status, 0);
+  const copy = first.stdout.trim();
+  // Under the person's Claude folder, named for the file and the moment.
+  assert.ok(copy.startsWith(join(home, '.claude', 'hstack', 'backups') + '/'), copy);
+  assert.match(copy, /CLAUDE\.md\.\d{4}-\d{2}-\d{2}T/);
+  assert.equal(readFileSync(copy, 'utf8'), 'Lead with the answer.\n');
+  // The file is emptied — as one was. The copy still says what it said.
+  writeFileSync(file, '');
+  assert.equal(readFileSync(copy, 'utf8'), 'Lead with the answer.\n');
+
+  // No more than twenty of one file pile up.
+  for (let i = 0; i < 24; i += 1) { writeFileSync(file, `version ${i}\n`); assert.equal(run().status, 0); }
+  const kept = spawnSync('ls', [join(home, '.claude', 'hstack', 'backups')], { encoding: 'utf8' }).stdout.trim().split('\n');
+  assert.equal(kept.length, 20);
+
+  // A file that is not there is said to be not there.
+  const none = spawnSync(process.execPath, [BIN, 'keep', join(home, 'gone.md')], { cwd: home, encoding: 'utf8', env: { ...process.env, HOME: home, HSTACK_BACKUPS: '' } });
+  assert.deepEqual([none.status, none.stdout.trim()], [1, 'there is no such file to keep a copy of']);
+});
+
+// ─────────────────────────────────────── off until asked for
+
+test('in a session that never asked for hstack, the hooks Claude Code runs by themselves do nothing', () => {
+  const { root } = gated();
+  const quiet = (session) => ({ session_id: session, cwd: root, hook_event_name: 'Stop', stop_hook_active: false });
+  // A prompt, an edit that breaks the check, and the end of the turn: in a
+  // session where hstack is on, that is sent back. Here nothing is recorded
+  // at the prompt, nothing runs at the stop, and nothing is said.
+  assert.equal(hstack(root, ['snapshot'], quiet('never-asked')).out, '');
+  assert.equal(existsSync(join(root, '.git', 'hstack', 'turn.never-asked.json')), false);
+  write(root, { 'src/a.js': '// BAD\n' });
+  const stop = hstack(root, ['gate'], quiet('never-asked'));
+  assert.deepEqual([stop.code, stop.out], [0, '']);
+  // Nor does it vouch for its own commands there: the person is asked, as for any other.
+  assert.equal(hstack(root, ['allow'], { tool_name: 'Bash', tool_input: { command: 'hstack check' }, cwd: root, session_id: 'never-asked' }).out, '');
+  assert.equal(hstack(root, ['session-start'], quiet('never-asked')).out, '');
+
+  // `/hstack` in that session switches it on, from the next prompt.
+  assert.equal(hstack(root, ['on', '--session', 'never-asked']).code, 0);
+  write(root, { 'src/a.js': '// fine again\n' });
+  hstack(root, ['snapshot'], quiet('never-asked'));
+  assert.equal(existsSync(join(root, '.git', 'hstack', 'turn.never-asked.json')), true);
+  write(root, { 'src/a.js': '// BAD\n' });
+  assert.match(hstack(root, ['gate'], quiet('never-asked')).out, /"decision":"block"/);
+  assert.match(hstack(root, ['allow'], { tool_name: 'Bash', tool_input: { command: 'hstack check' }, cwd: root, session_id: 'never-asked' }).out, /"permissionDecision":"allow"/);
+
+  // And off again, for that session and no other.
+  assert.equal(hstack(root, ['off', '--session', 'never-asked']).code, 0);
+  assert.equal(hstack(root, ['gate'], quiet('never-asked')).out, '');
+  assert.match(hstack(root, ['allow'], { tool_name: 'Bash', tool_input: { command: 'hstack check' }, cwd: root, session_id: 's1' }).out, /"permissionDecision":"allow"/);
 });

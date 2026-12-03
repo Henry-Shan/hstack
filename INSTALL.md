@@ -55,7 +55,7 @@ This runs every check once. It may take a while and may report failures; that is
 
 ## 6. Tell them what happens now
 
-From the next turn on, when Claude leaves edits behind, the checks for those files run by themselves and a new failure is sent back to be fixed. `/hstack` opens the pane; `/hstack pause` switches the gate off for this checkout.
+Installed, hstack does nothing by itself. Typing `/hstack` in a session switches it on for that session and opens the pane: from then on, when Claude leaves edits behind, the checks for those files run by themselves and a new failure is sent back to be fixed. `/hstack off` switches it off again; `/hstack pause` switches only the gate off, for this checkout. `/hstack context` is a separate switch: it lets Claude edit the conversation it reads (see the README's "Live context").
 
 ## Optional companions
 
@@ -75,4 +75,4 @@ claude plugin marketplace add pbakaus/impeccable     # then follow its README
 claude plugin uninstall hstack@hstack
 ```
 
-State hstack kept lives inside each repository's `.git/hstack/` and can be deleted.
+State hstack kept lives inside each repository's `.git/hstack/` and, for what belongs to a session rather than a repository — which sessions it is on in, backups of files edited in the pane, a mirrored conversation — under `~/.claude/hstack/`. Both can be deleted.

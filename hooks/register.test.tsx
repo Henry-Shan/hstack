@@ -21,7 +21,7 @@ const SURFACES = ['terminal', 'desktop', 'vscode', 'mobile'] as const
 const ndjson = (...events: object[]) => events.map(e => JSON.stringify(e)).join('\n') + '\n'
 
 const PROJECT = {
-  instructions: [{ label: '~/.claude/CLAUDE.md', path: '/Users/someone/.claude/CLAUDE.md' }, { label: 'CLAUDE.md', path: '/repo/CLAUDE.md' }],
+  instructions: [{ label: '~/.claude/CLAUDE.md', path: '/Users/someone/.claude/CLAUDE.md', layer: 'global' }, { label: 'CLAUDE.md', path: '/repo/CLAUDE.md', layer: 'repo' }],
   checks: ['lint', 'typecheck', 'test:web'],
   journeys: [{ name: 'e2e:web', cwd: 'apps/web' }],
   paused: false,
@@ -116,22 +116,41 @@ function host(on: On, stream: (argv: readonly string[]) => string, project: obje
   const ran: (readonly string[])[] = []
   const statuses: (string | undefined)[] = []
   const opened: string[] = []
-  const opens: { columns?: number; placement?: string }[] = []
+  const opens: { columns?: number; placement?: string; focus?: true }[] = []
   const answers = { journeys: 'null', project: JSON.stringify(project) }
+  const keeping = { fails: false }
   on('command.register', () => ({ value: { command: 'hstack' } }))
   on('ui.open', (_, e) => {
     opened.push(e.id)
-    opens.push({ ...(e.columns !== undefined ? { columns: e.columns } : {}), ...(e.placement !== undefined ? { placement: e.placement } : {}) })
+    opens.push({ ...(e.columns !== undefined ? { columns: e.columns } : {}), ...(e.placement !== undefined ? { placement: e.placement } : {}), ...(e.focus === true ? { focus: true } : {}) })
     return { value: { isPlaced: true } }
   })
   // The status line's own figures: a third of a 200k window, to begin with.
   const context = { tokens: 68_000, window: 200_000, percent: 34 }
-  on('session.usage', () => ({ value: { startedAt: 0, context: { ...context }, rateLimits: [] } }))
+  // Asked for the breakdown, it also says what the window holds: the parts,
+  // and each instruction or memory file with its size, as /context does.
+  const breakdown = {
+    categories: [
+      { name: 'Messages', tokens: 41_000, kind: 'used' }, { name: 'System tools', tokens: 18_400, kind: 'used' },
+      { name: 'Memory files', tokens: 2_300, kind: 'used' }, { name: 'Free space', tokens: 132_000, kind: 'free' },
+    ],
+    memoryFiles: [
+      { path: '/repo/CLAUDE.md', type: 'Project', tokens: 1_800 },
+      { path: '/Users/someone/.claude/projects/-repo/memory/MEMORY.md', type: 'AutoMem', tokens: 500 },
+    ],
+  }
+  // Most tests are not about the window's files: they are listed when a test
+  // turns this on.
+  const windowFiles = { on: false }
+  on('session.usage', (_, e) => ({
+    value: { startedAt: 0, context: { ...context, ...(e.breakdown !== undefined ? { breakdown: { ...breakdown, memoryFiles: windowFiles.on ? breakdown.memoryFiles : [] } } : {}) }, rateLimits: [] } as never,
+  }))
   on('turn.complete', (_, e) => ({ text: e.answer }))
   // The disk, for the editor: what each file holds and the version it stands at.
   const disk = new Map<string, { text: string; version: number }>([
     ['/repo/CLAUDE.md', { text: '# Project\n\nUse pnpm.\n', version: 7 }],
     ['/Users/someone/.claude/CLAUDE.md', { text: 'Lead with the answer.\n', version: 3 }],
+    ['/Users/someone/.claude/projects/-repo/memory/MEMORY.md', { text: '- [Deploys](deploys.md)\n', version: 1 }],
   ])
   const written: { path: string; text: string; ifVersion?: number }[] = []
 
@@ -160,14 +179,17 @@ function host(on: On, stream: (argv: readonly string[]) => string, project: obje
   })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.cwd', () => ({ value: '/repo' }))
+  on('session.id', () => ({ value: 's1' }))
+  on('ui.close', () => ({ value: undefined }))
   on('classic.Stop', () => ({}))
   on('classic.InstructionsLoaded', () => ({}))
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('prompt.compose', () => ({ sections: [{ id: 'intro', text: 'You are Claude.', scope: 'shared' as const }] }))
   on('process.run', (_, e) => {
     ran.push(e.argv)
-    const stdout = e.argv.includes('journeys') ? answers.journeys : e.argv.includes('project') ? answers.project : ''
-    return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    const stdout = e.argv.includes('journeys') ? answers.journeys : e.argv.includes('project') ? answers.project : e.argv.includes('keep') ? '/backups/copy' : ''
+    const exitCode = e.argv.includes('keep') && keeping.fails ? 1 : 0
+    return { value: { exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   // A test can hold a tool call open, to look at the pane while it runs.
   const hold: { until?: Promise<void> } = {}
@@ -183,16 +205,24 @@ function host(on: On, stream: (argv: readonly string[]) => string, project: obje
   // Runs are started unawaited, so that the end of a turn is not held up by
   // drawing. `settle` is the step between starting one and looking at it.
   const clock = mock.clock(on)
-  return { spawned, ran, statuses, opened, opens, context, disk, written, answers, hold, settle: () => clock.settle() }
+  return { spawned, ran, statuses, opened, opens, context, disk, written, windowFiles, keeping, answers, hold, settle: () => clock.settle() }
 }
 
 const STOP = { session_id: 's1', cwd: '/repo', stop_hook_active: false } as const
 const COMMAND = { command: 'hstack', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 } } as const
 const EDIT = { tool: 'Edit', file_path: '/repo/src/a.ts', old_string: 'a', new_string: 'b' } as const
 
+/**
+ * A session with hstack switched on, as nearly every test wants one: started,
+ * then `/hstack` typed in it. What a session gets before that is tested by
+ * name. The switching on is cleared from what the test sees, so that each
+ * test counts only what it did itself.
+ */
 async function begin($: Engine, seen: ReturnType<typeof host>) {
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await $.command.run({ ...COMMAND, args: '' })
   await seen.settle()
+  for (const list of [seen.opened, seen.opens, seen.ran, seen.statuses, seen.spawned]) list.length = 0
 }
 
 type Drawing = {
@@ -216,7 +246,7 @@ test('three stages, one line each, all grey but the context, and no card before 
 
   for (const surface of SURFACES) {
     const ui = await $.ui.mount({ ...PANE, surface })
-    expect(await row(ui, 'context')).toBe('● Context 2 instruction files')
+    expect(await row(ui, 'context')).toBe('● Context 2 CLAUDE.md layers')
     expect(await row(ui, 'checks')).toBe('○ Checks not run yet · 3 checks')
     // A browser run is Claude's call here, and the row says so.
     expect(await row(ui, 'verify')).toBe('○ Verify not run · optional')
@@ -247,8 +277,8 @@ test('the card shows one stage at a time: the one pressed, and nothing when it i
     // Another stage takes the card; the rows above it say what they said.
     await ui.press({ key: 'stage-context' })
     expect(await carded(ui)).toBe(CONTEXT)
-    expect((await ui.find({ key: 'file-0' }))?.text).toBe('~/.claude/CLAUDE.md')
-    expect((await ui.find({ key: 'file-1' }))?.text).toBe('CLAUDE.md')
+    expect((await ui.find({ key: 'file-0' }))?.text).toBe('global')
+    expect((await ui.find({ key: 'file-1' }))?.text).toBe('repo')
     expect(await texts(ui)).not.toContain('✓ lint')
     expect(await row(ui, 'checks')).toBe('● Checks 2 checks passed')
 
@@ -363,22 +393,25 @@ test('context lists instruction files as they load', async ($, on) => {
   const seen = host(on, () => PASSING, { ...PROJECT, instructions: [] })
   await begin($, seen)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await row(ui, 'context')).toBe('○ Context no CLAUDE.md or AGENTS.md here')
+  expect(await row(ui, 'context')).toBe('○ Context no CLAUDE.md here')
 
   await $.classic.InstructionsLoaded({ file_path: '/repo/CLAUDE.md', memory_type: 'Project', load_reason: 'session_start', cwd: '/repo' })
   await $.classic.InstructionsLoaded({ file_path: '/repo/apps/web/CLAUDE.md', memory_type: 'Project', load_reason: 'nested_traversal', cwd: '/repo' })
   await $.classic.InstructionsLoaded({ file_path: '/Users/someone/.claude/CLAUDE.md', memory_type: 'User', load_reason: 'session_start', cwd: '/repo' })
-  expect(await row(ui, 'context')).toBe('● Context 3 instruction files')
+  expect(await row(ui, 'context')).toBe('● Context 3 CLAUDE.md layers')
   await ui.press({ key: 'stage-context' })
-  const listed = []
-  for (const i of [0, 1, 2]) listed.push((await ui.find({ key: `file-${i}` }))?.text)
-  expect(listed).toEqual(['CLAUDE.md', 'apps/web/CLAUDE.md', '~/.claude/CLAUDE.md'])
+  // Each is a layer, named for where it sits, with its own path beside it.
+  const lines = await texts(ui)
+  for (const label of ['  CLAUDE.md', '  apps/web/CLAUDE.md', '  ~/.claude/CLAUDE.md']) expect(lines).toContain(label)
+  // A file written for another tool is heard loading and not shown.
+  await $.classic.InstructionsLoaded({ file_path: '/repo/AGENTS.md', memory_type: 'Project', load_reason: 'session_start', cwd: '/repo' })
+  expect(await row(ui, 'context')).toBe('● Context 3 CLAUDE.md layers')
 
   // A file already known from the disk is not listed twice when it is heard.
   seen.answers.project = JSON.stringify(PROJECT)
   await $.turn.start({ text: 'next', turnId: 't2' })
   await seen.settle()
-  expect(await row(ui, 'context')).toBe('● Context 3 instruction files')
+  expect(await row(ui, 'context')).toBe('● Context 3 CLAUDE.md layers')
 
   await ui.unmount()
 })
@@ -756,8 +789,10 @@ test('an engine that cannot start says so instead of drawing nothing', async ($,
   on('process.spawn', async function* () {
     throw new Error('spawn node ENOENT')
   })
+  on('session.id', () => ({ value: 's1' }))
   const clock = mock.clock(on)
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await $.command.run({ ...COMMAND, args: '' })
   await clock.settle()
   await $.classic.Stop(STOP)
   await clock.settle()
@@ -888,7 +923,7 @@ test('with the whole window the card fills it, whatever has or has not happened'
   // kept that — four rows in the corner of an empty screen.
   const whole = await $.ui.mount({ ...PANE, props: { ...PANE.props, placement: 'full', bodyColumns: 200, scroll: { offset: 0, bodyRows: 56 } }, surface: 'terminal' })
   expect(await carded(whole)).toBe(CONTEXT)
-  expect((await whole.find({ key: 'file-1' }))?.text).toBe('CLAUDE.md')
+  expect((await whole.find({ key: 'file-1' }))?.text).toBe('repo')
   // The bar runs the width of the window, with the verdict's place at its end.
   const all = await texts(whole)
   const at = all.indexOf('context ')
@@ -903,40 +938,164 @@ test('with the whole window the card fills it, whatever has or has not happened'
 
   // A window too narrow to divide is drawn as the dock is: one column.
   const slim = await $.ui.mount({ ...PANE, props: { ...PANE.props, placement: 'full', bodyColumns: 80, scroll: { offset: 0, bodyRows: 40 } }, surface: 'terminal' })
-  expect(await row(slim, 'context')).toBe('● Context 2 instruction files')
+  expect(await row(slim, 'context')).toBe('● Context 2 CLAUDE.md layers')
   await slim.unmount()
 })
 
-test('an instruction file is edited where it is listed, and saved only if it is still the file that was opened', async ($, on) => {
+/** The editor's field, whatever address it is under now: it is drawn anew after each Enter. */
+const editor = async (ui: Drawing) => {
+  for (let n = 0; n < 40; n += 1) if ((await ui.find({ key: `editor-${n}` })) !== undefined) return `editor-${n}`
+  return undefined
+}
+type Typing = Drawing & { input: (target: { key: string; text: string; kind?: 'change' | 'submit' }) => Promise<unknown> }
+/** Type into the editor and press Enter — or, with `change`, only type. */
+const type = async (ui: Typing, text: string, kind?: 'change') => ui.input({ key: (await editor(ui)) ?? 'editor-0', text, ...(kind !== undefined ? { kind } : {}) })
+
+const contents = async (ui: Drawing, i: number) => ((await ui.find({ key: `contents-${i}` })) as { props?: { text?: string } } | undefined)?.props?.text
+const progress = async (ui: Drawing) => (await texts(ui)).find(t => /% viewed/.test(t))?.trim()
+
+test('the context card shows every CLAUDE.md layer in full, outermost first, and nothing written for another tool', async ($, on) => {
   const seen = host(on, () => PASSING)
+  seen.windowFiles.on = true
+  await begin($, seen)
+
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    await ui.press({ key: 'stage-context' })
+    await seen.settle()
+    // Two layers, each whole: the person's own, then the repository's. The
+    // memory index the window also holds is not a CLAUDE.md and is not shown.
+    expect(await row(ui, 'context')).toBe('● Context 2 CLAUDE.md layers')
+    expect(await contents(ui, 0)).toBe('Lead with the answer.')
+    expect(await contents(ui, 1)).toBe('# Project\n\nUse pnpm.')
+    expect(await ui.find({ key: 'contents-2' })).toBeUndefined()
+    const lines = await texts(ui)
+    expect(lines).toContain('global')
+    expect(lines).toContain('  ~/.claude/CLAUDE.md')
+    expect(lines).toContain('repo')
+    // What a layer costs, where Claude Code says.
+    expect(lines).toContain('  CLAUDE.md  2k')
+    // And the rest of what the agent is working from, as /context names it.
+    expect(lines).toContain('in the window: messages 41k, system tools 18k, memory files 2k')
+    // It all fits the window here, so all of it has been seen: of the 68k in
+    // the window, these layers are 2k.
+    expect(await progress(ui)).toBe('100% viewed · 2k of 68k')
+    await ui.press({ key: 'stage-context' })
+    await ui.unmount()
+  }
+})
+
+test('a long layer is drawn whole, the pane scrolls it, and a note says how far through it one is', async ($, on) => {
+  const seen = host(on, () => PASSING)
+  seen.disk.set('/repo/CLAUDE.md', { text: Array.from({ length: 200 }, (_, i) => `line ${i + 1}`).join('\n') + '\n', version: 2 })
+  await begin($, seen)
+  const at = (offset: number) => ({ ...PANE, props: { ...PANE.props, scroll: { offset, bodyRows: 40 } }, surface: 'terminal' as const })
+  const ui = await $.ui.mount(at(0))
+  await ui.press({ key: 'stage-context' })
+  await seen.settle()
+  // All two hundred lines are in the drawing: nothing is cut off at a count.
+  expect((await contents(ui, 1))?.split('\n').length).toBe(200)
+  // At the top, a fifth or so has been in the window.
+  const top = await progress(ui)
+  expect(top).toMatch(/^1\d% viewed$/)
+  await ui.unmount()
+
+  // The engine moves the window and asks again: the note moves with it, and
+  // is the same words pinned to the window's top.
+  const middle = await $.ui.mount(at(90))
+  await seen.settle()
+  expect(await progress(middle)).toMatch(/^[56]\d% viewed$/)
+  await middle.unmount()
+  const end = await $.ui.mount(at(190))
+  await seen.settle()
+  expect(await progress(end)).toBe('100% viewed')
+  await end.unmount()
+
+  // Claude changes the file: the card is showing what is no longer there.
+  const again = await $.ui.mount(at(0))
+  seen.disk.set('/repo/CLAUDE.md', { text: 'Rewritten by Claude.\n', version: 3 })
+  await $.tool.call({ tool: 'Edit', file_path: '/repo/CLAUDE.md', old_string: 'a', new_string: 'b' })
+  await seen.settle()
+  expect(await contents(again, 1)).toBe('Rewritten by Claude.')
+  await again.unmount()
+})
+
+/** What hstack's own editor is showing: its rows of text, top to bottom. */
+const shownIn = async (ui: Drawing) => (await (ui as Drawing & { findAll: (q: { type: 'Text'; in: string }) => Promise<{ text: string }[]> }).findAll({ type: 'Text', in: 'editor' })).map(t => t.text)
+/** Type as a person does: a key for each character, Enter for each new line. */
+const keys = async (ui: { key: (e: { key: string }) => Promise<void> }, text: string) => {
+  for (const ch of text) await ui.key({ key: ch === '\n' ? 'return' : ch })
+}
+
+test('a layer is edited where it is read, in an editor of hstack\'s own: Enter is a new line, ctrl+s saves', async ($, on) => {
+  const seen = host(on, () => PASSING)
+  // A file with a line far wider than the card: the surface's own text field
+  // collapsed on these to one truncated line over a blank box.
+  const long = '- Lead with the answer. No preamble, no restating my question, no announcing what you are about to do, and no closing pep talk either.'
+  seen.disk.set('/repo/CLAUDE.md', { text: `# Project\n\n${long}\n`, version: 7 })
   await begin($, seen)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   await ui.press({ key: 'stage-context' })
-  expect(await texts(ui)).toContain('press one to edit it here')
+  await seen.settle()
 
-  // Pressed, a file opens in the card: its text, in a field.
-  await ui.press({ key: 'file-1' })
-  expect(await texts(ui)).toContain('CLAUDE.md')
+  // Each layer has its own way in; the one in view also answers to `e`.
+  expect((await ui.find({ key: 'edit-0' }))?.text).toBe('edit')
+  const opens = seen.opens.length
+  await ui.press({ key: 'edit-1' })
   expect(await ui.find({ key: 'editor' })).toBeDefined()
-  expect(await ui.find({ key: 'file-0' })).toBeUndefined()
-  expect(seen.written).toEqual([])
+  expect(await ui.find({ key: 'contents-1' })).toBeUndefined()
+  // The pane takes the window and the keyboard as it opens the editor: a
+  // docked pane cannot be given the keys for an editor of its own, and
+  // without them a mouse press on "edit" left every letter typed going to
+  // the prompt box — where Enter sent it to Claude.
+  expect(seen.opens.slice(opens)).toEqual([{ placement: 'full', focus: true }])
 
-  // Enter saves what was typed, against the version that was read.
-  await ui.input({ key: 'editor', text: '# Project\n\nUse pnpm.\nNever use npm.\n' })
-  expect(seen.written).toEqual([{ path: '/repo/CLAUDE.md', text: '# Project\n\nUse pnpm.\nNever use npm.\n', ifVersion: 7 }])
-  expect(seen.disk.get('/repo/CLAUDE.md')?.text).toBe('# Project\n\nUse pnpm.\nNever use npm.\n')
-  expect(await texts(ui)).toContain('saved · 5 lines')
+  // The whole file is there, the long line wrapped onto rows, none cut off.
+  const rows = await shownIn(ui)
+  expect(rows[0]).toBe('# Project')
+  expect(rows.filter(r => long.includes(r.trim()) && r.trim() !== '').map(r => r.trim()).join(' ')).toBe(long)
+  expect(rows.some(r => r.includes('…'))).toBe(false)
+
+  // Typing changes nothing on disk, and Enter is a new line — not a save.
+  await ui.key({ key: 'pagedown' })
+  await keys(ui, 'Never use npm.\nUse pnpm.')
+  expect(seen.written).toEqual([])
+  expect((await shownIn(ui)).some(r => r.includes('line 5 of 5 · not saved'))).toBe(true)
+
+  // ctrl+s saves what is in the editor, against the version that was read —
+  // after a copy of the file as it stood has been kept.
+  await ui.key({ key: 's', ctrl: true })
+  expect(seen.ran.filter(argv => argv.includes('keep')).map(argv => argv.slice(2))).toEqual([['keep', '/repo/CLAUDE.md']])
+  expect(seen.written).toEqual([{ path: '/repo/CLAUDE.md', text: `# Project\n\n${long}\nNever use npm.\nUse pnpm.\n`, ifVersion: 7 }])
+  expect(await texts(ui)).toContain('saved · 6 lines · the version before is kept')
+  // What is on screen is what is on disk, and the editor says so.
+  expect((await shownIn(ui)).some(r => r.includes('not saved'))).toBe(false)
+
+  // Saved again with nothing changed, nothing is written.
+  await ui.key({ key: 's', ctrl: true })
+  expect(seen.written.length).toBe(1)
+  expect(await texts(ui)).toContain('no changes to save')
+
+  // Backspace, the arrows and a click do what they do anywhere.
+  await keys(ui, '!!')
+  await ui.key({ key: 'backspace' })
+  await ui.key({ key: 'left' })
+  await ui.key({ key: 'right' })
+  await ui.pointer({ type: 'down', x: 2, y: 0, button: 'left' })
+  await keys(ui, 'X')
+  expect((await shownIn(ui))[0]).toBe('# XProject')
+  await ui.key({ key: 'backspace' })
+  expect((await shownIn(ui))[0]).toBe('# Project')
 
   // Something else changes the file — Claude, or another editor. The next
   // save does not land on top of that change, and says why.
   seen.disk.set('/repo/CLAUDE.md', { text: 'changed by Claude\n', version: 12 })
-  await ui.input({ key: 'editor', text: 'mine\n' })
+  await ui.key({ key: 's', ctrl: true })
   expect(seen.disk.get('/repo/CLAUDE.md')?.text).toBe('changed by Claude\n')
   expect(await texts(ui)).toContain('not saved: the file changed on disk since it was opened. Save again to overwrite it.')
-  // Saving again is the decision to overwrite.
-  await ui.input({ key: 'editor', text: 'mine\n' })
-  expect(seen.disk.get('/repo/CLAUDE.md')?.text).toBe('mine\n')
-  expect(await texts(ui)).toContain('saved · 2 lines')
+  // Saving again is the decision to overwrite; what was typed was never lost.
+  await ui.key({ key: 's', ctrl: true })
+  expect(seen.disk.get('/repo/CLAUDE.md')?.text).toBe(`# Project\n\n${long}\nNever use npm.\nUse pnpm.!\n`)
 
   // A turn starting, or a check failing, does not take the card from
   // someone who is typing in it.
@@ -944,31 +1103,119 @@ test('an instruction file is edited where it is listed, and saved only if it is 
   await seen.settle()
   expect(await ui.find({ key: 'editor' })).toBeDefined()
 
-  // The person's own editor is one press away, and so is the list.
+  // The person's own editor is one press away, and so is reading it again:
+  // what was saved is what is shown.
   await ui.press({ key: 'open-file' })
   expect(seen.ran.at(-1)).toEqual(['open', '/repo/CLAUDE.md'])
-  await ui.press({ key: 'files' })
+  await ui.post({ kind: 'done', path: '/repo/CLAUDE.md', text: seen.disk.get('/repo/CLAUDE.md')?.text ?? '', isDirty: false })
   expect(await ui.find({ key: 'editor' })).toBeUndefined()
-  expect((await ui.find({ key: 'file-0' }))?.text).toBe('~/.claude/CLAUDE.md')
+  // Done: the window is given back, to the seat the pane had.
+  expect(seen.opens.at(-1)).toEqual({})
+  expect(await contents(ui, 1)).toBe(`# Project\n\n${long}\nNever use npm.\nUse pnpm.!`)
   await ui.unmount()
 })
 
-test('what was typed and not saved is still there when the file is opened again', async ($, on) => {
+test('a save that would empty a file, or cut most of it, is refused once; nothing is written without a copy; and a save can be undone', async ($, on) => {
+  // A person's global CLAUDE.md was found empty after the first editor had
+  // been used on it. These are the things that would have stopped that,
+  // whatever editor asks for the save.
+  const seen = host(on, () => PASSING)
+  const long = Array.from({ length: 60 }, (_, i) => `- rule ${i + 1}: lead with the answer`).join('\n') + '\n'
+  const path = '/Users/someone/.claude/CLAUDE.md'
+  seen.disk.set(path, { text: long, version: 3 })
+  await begin($, seen)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'stage-context' })
+  await seen.settle()
+  await ui.press({ key: 'edit-0' })
+  const save = (text: string) => ui.post({ kind: 'save', path, text })
+
+  // An empty text: not saved, and said why.
+  await save('')
+  expect(seen.written).toEqual([])
+  expect(seen.disk.get(path)?.text).toBe(long)
+  expect(await texts(ui)).toContain('not saved: this would empty the file. Save again to really do that.')
+  // Most of the file gone is asked about the same way.
+  await save('- rule 1: lead with the answer')
+  expect(seen.written).toEqual([])
+  expect(await texts(ui)).toContain('not saved: this would cut the file from 61 lines to 2. Save again to really do that.')
+
+  // No copy, no write.
+  seen.keeping.fails = true
+  await save(long.replace('rule 1:', 'rule one:'))
+  expect(seen.written).toEqual([])
+  expect(await texts(ui)).toContain('not saved: a copy of the file as it stands could not be kept first.')
+  seen.keeping.fails = false
+
+  // An ordinary change is saved, and one press puts the file back.
+  await save(long.replace('rule 1:', 'rule one:'))
+  expect(seen.disk.get(path)?.text).toBe(long.replace('rule 1:', 'rule one:'))
+  expect((await ui.find({ key: 'undo' }))?.text).toBe('undo the save')
+  await ui.press({ key: 'undo' })
+  expect(seen.disk.get(path)?.text).toBe(long)
+  expect(await texts(ui)).toContain('undone: the file is as it was before the save')
+  // The editor takes the file as it now is, not what it held before.
+  expect((await shownIn(ui))[0]).toBe('- rule 1: lead with the answer')
+
+  // The same text saved twice is a decision: the file is emptied, with a
+  // copy kept, and can still be put back.
+  await save('')
+  await save('')
+  expect(seen.disk.get(path)?.text).toBe('')
+  await ui.press({ key: 'undo' })
+  expect(seen.disk.get(path)?.text).toBe(long)
+  await ui.unmount()
+})
+
+test('what was typed and not saved is still there when the layer is edited again', async ($, on) => {
   const seen = host(on, () => PASSING)
   await begin($, seen)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   await ui.press({ key: 'stage-context' })
-  await ui.press({ key: 'file-1' })
-  await ui.input({ key: 'editor', text: 'half a thought', kind: 'change' })
+  await seen.settle()
+  await ui.press({ key: 'edit-1' })
+  // Leaving with something typed: nothing is written, and nothing is lost.
+  await ui.post({ kind: 'done', path: '/repo/CLAUDE.md', text: 'half a thought', isDirty: true })
   expect(seen.written).toEqual([])
-  await ui.press({ key: 'files' })
-  await ui.press({ key: 'file-1' })
-  expect(await texts(ui)).toContain('unsaved changes from before are still here')
-  // A file that cannot be read says so and opens nothing.
-  seen.disk.delete('/Users/someone/.claude/CLAUDE.md')
-  await ui.press({ key: 'files' })
-  await ui.press({ key: 'file-0' })
   expect(await ui.find({ key: 'editor' })).toBeUndefined()
+  await ui.press({ key: 'edit-1' })
+  expect(await texts(ui)).toContain('unsaved changes from before are still here')
+  expect((await shownIn(ui))[0]).toBe('half a thought')
+  await ui.post({ kind: 'done', path: '/repo/CLAUDE.md', text: 'half a thought', isDirty: true })
+  await ui.unmount()
+
+  // A layer that cannot be read says so, and offers no editor for it.
+  seen.disk.delete('/Users/someone/.claude/CLAUDE.md')
+  await $.tool.call({ tool: 'Write', file_path: '/Users/someone/.claude/CLAUDE.md', content: 'x' })
+  await seen.settle()
+  const after = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await seen.settle()
+  expect(await texts(after)).toContain('This file could not be read.')
+  expect(await after.find({ key: 'edit-0' })).toBeUndefined()
+  await after.unmount()
+})
+
+test('where a surface cannot run the editor, its own text field is used, and is a new field after every Enter', async ($, on) => {
+  const seen = host(on, () => PASSING)
+  await begin($, seen)
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  await ui.press({ key: 'stage-context' })
+  await seen.settle()
+  await ui.press({ key: 'edit-1' })
+  expect(await editor(ui)).toBe('editor-0')
+  await type(ui, '# Project\n\nUse pnpm.\nNever use npm.')
+  expect(seen.written).toEqual([{ path: '/repo/CLAUDE.md', text: '# Project\n\nUse pnpm.\nNever use npm.\n', ifVersion: 7 }])
+  // The surface empties a field that has been submitted, and gives it its
+  // text again only as a new field. The first version left the emptied one
+  // on screen over a file that was not empty, and the next Enter saved the
+  // emptiness: that is how a global CLAUDE.md came to be zero bytes long.
+  expect(await editor(ui)).toBe('editor-1')
+  expect(((await ui.find({ key: 'editor-1' })) as { props?: { value?: string } } | undefined)?.props?.value).toBe('# Project\n\nUse pnpm.\nNever use npm.\n')
+  // And an Enter on an emptied field is refused, not saved.
+  await type(ui, '')
+  expect(seen.written.length).toBe(1)
+  await ui.press({ key: 'files' })
+  expect(await editor(ui)).toBeUndefined()
   await ui.unmount()
 })
 
@@ -1008,4 +1255,44 @@ test('where a browser run is required, a check that found none says it is owed',
   expect(await row(ui, 'verify')).toBe('● Verify asked for a browser run')
   expect(await texts(ui)).toContain('not verified yet')
   await ui.unmount()
+})
+
+test('a new session gets the command and nothing else, until /hstack is typed in it', async ($, on) => {
+  const seen = host(on, () => FAILING)
+  const compose = async () => (await $.prompt.compose({ model: 'm', promptModel: 'm', surfaces: ['terminal'], tools: [], outputStyle: null, traits: [] })).sections.map(s => s.id)
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await seen.settle()
+  // Nothing was run to look the project over, nothing opened, nothing said
+  // to the person, and not a word added to what Claude is told.
+  expect([seen.ran.length, seen.opened.length, seen.statuses.length]).toEqual([0, 0, 0])
+  expect(await compose()).toEqual(['intro'])
+
+  // A prompt, an edit, a check Claude happens to run, the end of the turn —
+  // one that would be sent back if hstack were on. Nothing of hstack's moves.
+  await $.turn.start({ text: 'do it', turnId: 't1' })
+  await $.tool.call(EDIT)
+  await $.tool.call({ tool: 'Bash', command: 'hstack check' })
+  await $.classic.Stop(STOP)
+  await seen.settle()
+  expect([seen.spawned.length, seen.ran.length, seen.opened.length, seen.statuses.length]).toEqual([0, 0, 0, 0])
+
+  // `/hstack`, typed here: on, for this session — and marked so on disk,
+  // where the hooks Claude Code runs by itself look.
+  expect((await $.command.run({ ...COMMAND, args: '' })).text).toBe('hstack is on in this session, from the next prompt. Pane opened.')
+  await seen.settle()
+  expect(seen.ran.some(argv => argv.slice(2).join(' ') === 'on --session s1')).toBe(true)
+  expect(seen.opened).toEqual(['hstack'])
+  expect(await compose()).toEqual(['intro', 'hstack:stages'])
+  await $.classic.Stop(STOP)
+  await seen.settle()
+  expect(seen.spawned[0]?.argv.slice(2)).toEqual(['gate', '--prerun', '--session', 's1', '--ndjson'])
+
+  // And `/hstack off`: as it was before.
+  expect((await $.command.run({ ...COMMAND, args: 'off' })).text).toBe('hstack is off in this session. /hstack switches it back on.')
+  expect(seen.ran.at(-1)?.slice(2)).toEqual(['off', '--session', 's1'])
+  const spawned = seen.spawned.length
+  await $.classic.Stop(STOP)
+  await seen.settle()
+  expect(seen.spawned.length).toBe(spawned)
+  expect(await compose()).toEqual(['intro'])
 })

@@ -1,0 +1,45 @@
+hstack — third-party notices
+
+LIVE CONTEXT
+
+hstack's live context (hooks/context.ts, hooks/live.ts, lib/live.mjs) implements the method
+of "Context Language Models":
+
+    Rulin Shao, Shannon Zejiang Shen, Junjie Oscar Yin, Yuetai Li, Minheng Wang,
+    Hamish Ivison, Radha Poovendran, Nathan Lambert, Teng Xiao, Mike Lewis,
+    Wen-tau Yih, Luke Zettlemoyer, Pang Wei Koh. Context Language Models.
+    arXiv:2609.37725, 2026.
+
+The method — mirror the model's context to a file, let the model edit the file with ordinary
+tools, and make the edited file its next context — is the paper's. The code here is hstack's
+own, written for Claude Code.
+
+Its design follows pi-clm (https://github.com/lolipopshock/pi-clm), a Pi extension that
+implements the same method for an interactive coding agent: one block per message; an
+untouched block kept as the host's own message and an edited one lowered to text; tool calls
+kept only in whole pairs; reminders at fractions of a budget, re-armed when the context
+shrinks; a commit at the end of a turn. pi-clm is distributed under the MIT License:
+
+    Copyright 2026 Emanuel Casco
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy of this
+    software and associated documentation files (the "Software"), to deal in the Software
+    without restriction, including without limitation the rights to use, copy, modify, merge,
+    publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons
+    to whom the Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all copies or
+    substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+    INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+    PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE
+    FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+    OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+
+The paper's research code (https://github.com/facebookresearch/context-language-models) is
+licensed CC BY-NC 4.0, which does not permit commercial use. No source from it is included
+in this repository. What hstack has in common with it is what the paper describes: a mirror
+file with a block per message under a `[[CTX_TURN …]]` header, a `fit` or `shrink` gate on
+the size of an edit, and reminders at fractions of a token budget.

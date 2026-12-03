@@ -65,13 +65,42 @@ hstack                                            failing
 
 That one is the failure the three observers exist for: the screen showed the item and the API answered 201, and nothing was stored.
 
-**The screens are one key away.** Press `v` in the Verify card, or press any step, and the journey opens in your browser: every step with the real screen it left, the failing step marked with its reason and the test's own line, what each observer saw, and a strip of every screen along the bottom. The arrow keys walk the steps. It is one self-contained file, written beside hstack's other state and not into your project: nothing is uploaded and nothing is fetched, and it still opens after the next test run has deleted the screenshots.
+**The screens are one key away.** Press `v` in the Verify card, or press any step, and the journey opens in your browser: every step with the real screen it left, the failing step marked with its reason and the test's own line, what each observer saw, and a strip of every screen along the bottom. The arrow keys walk the steps; the round button plays them.
+
+The page is live. Leave it open and it follows the work: when Claude runs the next journey its steps appear as they run, the page goes to whatever failed, and nothing needs reloading — unless you are reading a step, in which case it leaves you there until the next run. It is served by hstack to this machine only: on `127.0.0.1`, at an address with a random token in it, answering nothing but its own pages and the pictures of the journeys it lists. The server starts when the page is first asked for and stops by itself half an hour after the last page closes; the next one takes the same address, so a tab left open carries on.
 
 The pictures are in a browser because a terminal is made of characters. hstack did try to draw the screenshot in the pane, from coloured block characters; it came out blurry, then, sharpened, scrambled — how those characters are drawn is each terminal's own affair, and most terminals cannot show an image at all. The per-step frames come from the three-channel fixture and need Chromium; without them every step shows the final screen.
 
 **`f` gives the pane the whole window**, laid out for it: the context bar across the top, the stages in a rail on the left, and the card filling everything else. Escape gives the window back. The line between the conversation and a docked pane is Claude Code's, not hstack's: it drags between 24 columns and 45% of the window, and `f` is the way past that.
 
-**Instruction files are edited where they are listed.** Press a file in the Context card and it opens there in a text field — as tall as the card, so with the whole window it is most of the screen. Enter saves; a new line is typed as in the prompt box; Tab leaves the field. A save lands only if the file is still the one that was opened: if Claude or another editor changed it meanwhile, the pane says so instead of writing over the change, and saving again is the decision to overwrite. What was typed and not saved is kept if the card is taken elsewhere.
+**The Context card shows what is plugged into the agent: every CLAUDE.md layer, in full.** Your own (`~/.claude/CLAUDE.md`), any above the repository, the repository's, and any in the folder being worked in — outermost first, each with what it costs in tokens where Claude Code says. Files written for other tools, such as `AGENTS.md`, are not shown. The pane scrolls as any pane does — the mouse wheel, Page Up and Page Down — and a note pinned to the top of its window says how far through you are: `52% viewed · 2k of 58k`, the layers' share of what is in the context window. Under the layers is what else fills the window: messages, tools, skills, the system prompt.
+
+`edit` beside a layer opens it in an editor in the pane, which takes the whole window while you edit so that what you type goes to the file and not to the prompt box. It is an editor: long lines wrap, Enter is a new line, the arrows, Home, End and Page keys move, a click puts the cursor there, `ctrl+s` saves and `done` gives the window back. Saving is careful, because these are the files every session runs under:
+
+- nothing is written if nothing changed;
+- a text that would empty the file, or cut it by more than half, is refused once — saving the same text again is the decision to do it;
+- a copy of the file as it stands is kept first, under `~/.claude/hstack/backups/`, and without the copy nothing is written;
+- `undo the save` puts back what the file said;
+- a save lands only if the file is still the one that was read: if Claude or another editor changed it meanwhile, the pane says so instead of writing over the change.
+
+**Live context: Claude can edit the conversation it reads.** The layers above are what a session starts from; the last layer is the conversation itself, and `/hstack context` makes that one Claude's to edit. The conversation is mirrored to a file, one block per message; Claude rewrites the file with its ordinary tools — replacing a search and its three thousand lines of output with the one line it learned from them — and what the file then says becomes the conversation. This is the method of [Context Language Models](https://arxiv.org/abs/2609.37725) (Shao et al., 2026), built for Claude Code after the design of [pi-clm](https://github.com/lolipopshock/pi-clm).
+
+```
+│ live context  the conversation, as Claude will next read it      edit │
+│ 10 turns, ~307 tokens, 1 edit applied                                 │
+│ Claude edited it at 04:42: ~7.4k → ~225 tokens (1 rewritten, 1        │
+│ removed, 1 note). It is the conversation now.                         │
+│  1   user           17  Run the shell command: cat data.txt   — then… │
+│  2   assistant      21  [tool call: Bash]                             │
+│  3 ✎ note            6  data.txt has 300 lines.                       │
+│  4   assistant       1  done                                          │
+```
+
+- **What Claude is given.** The file's path, how it works, and three commands that need no permission prompt: `hstack ctx list` (the turns: number, role, size, how each begins), `hstack ctx collapse 7-19` with a note on stdin (those turns become that note), and `hstack ctx drop 3,5`. It may also edit the file directly. It is reminded at 50%, 75% and 90% of the context budget, once each.
+- **What happens to an edit.** It is read back when the command that made it returns, and the tool's result says what came of it. A block left exactly as it was stays the engine's own message, tool calls included; a reworded one becomes text; a new one is a note, marked `✎` in the card. A tool call kept without its result, or a result without its call, is flattened to text rather than refused. The request being worked on is pinned: dropped or reworded, it is put back.
+- **When it takes hold.** An accepted edit shows in the mirror at once and becomes the transcript when the turn ends — the one moment Claude Code lets a plugin replace it. If the window fills first, mid-turn, and the edit makes room, it stands in for the summary the engine would have written. A `/compact` you type still gets the engine's summary.
+- **You can edit it too.** `edit` opens the mirror in the same editor as the CLAUDE.md layers; what you save is taken as Claude's edits are, and is the conversation from the end of the next turn.
+- **What it is not.** Nothing is removed unless Claude or you remove it. The mirror is conversation data: it is kept under `~/.claude/hstack/live/`, readable only by you, and removed with `/hstack context off`. Text Claude writes into its own context is marked as a note and is never passed off as yours or as a tool's — but a model can still drop something it should have kept, which is why the card shows every edit.
 
 **The context window is the bar at the top**: how full it is, as the status line counts it, read again at every step of a turn. It turns amber at three quarters and red at nine tenths.
 
@@ -107,7 +136,7 @@ or from a shell:
 claude plugin install hstack --marketplace Henry-Shan/hstack
 ```
 
-Needs Node 18 or newer on PATH, and git. Nothing to configure. While the repository is private, installing needs read access to it and a git credential for github.com already on the machine.
+Needs Node 18 or newer on PATH, and git. Nothing to configure. **Installed, it does nothing until you type `/hstack` in a session**: no pane, no gate, not a word added to what Claude is told. That switches it on for that session only. While the repository is private, installing needs read access to it and a git credential for github.com already on the machine.
 
 To watch it work before installing anything, clone the repository and run `bash demo.sh`.
 
@@ -131,10 +160,12 @@ To watch it work before installing anything, clone the repository and run `bash 
 
 | | |
 |---|---|
-| `/hstack` | open the pane |
+| `/hstack` | switch hstack on in this session and open the pane |
+| `/hstack off` | switch it off again: the session is as if hstack were not installed |
 | `/hstack pause` · `/hstack resume` | switch the end-of-turn gate off or on for this checkout |
+| `/hstack context` · `/hstack context off` | let Claude edit the conversation it reads, or stop |
 
-That is all there is for you to do. `hstack` is also a command on the agent's PATH — `hstack check` and `hstack prove` are its closing steps — and you can use it to look: `hstack list` shows every check and where it came from, `hstack status` the last run.
+That is all there is for you to do. `hstack` is also a command on the agent's PATH — `hstack check` and `hstack prove` are its closing steps — and you can use it to look: `hstack list` shows every check and where it came from, `hstack status` the last run, `hstack view --open` the journeys in your browser.
 
 Two skills come with it: **check** (run and read the checks) and **prove** (a Playwright fixture that asserts a feature reached the screen, the wire and the store).
 
@@ -153,9 +184,12 @@ Only for what cannot be derived. `.hstack.json` at the repository root:
   "maxAttempts": 3,
   "proof": "optional",
   "autoApprove": true,
-  "gate": true
+  "gate": true,
+  "context": { "budget": 120000, "reminders": [0.5, 0.75, 0.9], "gate": "fit" }
 }
 ```
+
+`context` is for live context, and every part of it is optional: `budget` is the size in tokens Claude is asked to keep its context under (the model's own window, unless you set one), `reminders` the fractions of it at which Claude is told, and `gate` is `"fit"` (an edit may grow the context, so long as it still fits) or `"shrink"` (an edit must make it smaller).
 
 `proof` is `"optional"` (the default: a browser run is the agent's call), `"required"` (the gate asks for one when the app changed) or `false`.
 
@@ -165,10 +199,16 @@ A check whose command runs Playwright is a journey: it runs at the end of a turn
 
 - It predicts CI; it does not emulate it. No containers, no secrets, no services. Checks that need those are named by `hstack list` as not mirrored.
 - `build` is never derived: too slow for the end of every turn. Add it under `checks` if you want it.
-- The pane needs a Claude Code recent enough to load mods. On an older one the gate still works; you just do not get the pane.
+- The pane needs a Claude Code recent enough to load mods. On an older one there is no pane and no `/hstack` to switch hstack on with; `hstack on --session <id>` from a shell switches the gate on for a session.
 - Journey steps come from a reporter added to Playwright through its `PW_TEST_REPORTER` variable, tested with Playwright 1.63. Where that does not load, the suite still runs and still gives its verdict; it is just one line.
-- Screenshots are shown in a browser, not in the pane. The frame for each step needs the fixture from the `prove` skill and Chromium; without them every step shows the final screen.
+- Screenshots are shown in a browser, not in the pane. The frame for each step needs the fixture from the `prove` skill and Chromium; without them every step shows the final screen. While a journey runs the page shows its steps; its screens arrive when it ends.
+- Live context takes hold when a turn ends, not at the next request: inside one long turn an edit is accepted and shown but the engine still sends the old transcript, until the turn ends or the window fills. That is Claude Code's rule for when a plugin may replace a transcript, not a choice. An edit you make by hand between turns likewise takes hold at the end of the next turn.
+- A docked pane cannot be given the keyboard for an editor of its own, so editing takes the whole window; after Escape the editor is still open in the docked pane, where a click in the text takes the keys.
 - Verified on macOS. Linux should behave the same; Windows is untested.
+
+## Credits
+
+Live context implements the method of *Context Language Models* (Rulin Shao, Shannon Zejiang Shen, Junjie Oscar Yin and others, 2026, [arXiv:2609.37725](https://arxiv.org/abs/2609.37725)), after the design of [pi-clm](https://github.com/lolipopshock/pi-clm), which is MIT-licensed. The paper's research code is under CC BY-NC 4.0; none of it is in this repository. See [NOTICE](NOTICE).
 
 ## Works well with
 
