@@ -117,6 +117,8 @@ export type HstackStages = {
   file?: string
   /** That file is open in the editor: someone may be typing in it. */
   isEditing?: boolean
+  /** Where the editor opens: the start of the first line that begins with this. A turn of the conversation, pressed in the card. */
+  seek?: string
   /** Instruction files heard loading in this session, as absolute paths with a label. */
   instructions: { label: string; path: string }[]
 }
@@ -253,6 +255,8 @@ declare module 'claude-code' {
       docs: Shaped<Record<string, HstackDoc>>
       isPaused: boolean
       isDismissed: boolean
+      /** Live context was switched off by the person in this session: `/hstack` does not switch it back on. */
+      isContextOff: boolean
       /** hstack is switched on in this session: the person ran `/hstack` here. */
       isOn: boolean
       /** Live context: the conversation as a file its reader may edit. */

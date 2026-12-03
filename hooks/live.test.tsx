@@ -124,24 +124,28 @@ const PANE = { plugin: 'hstack', component: 'Pane', requestId: 'hstack', props: 
 async function card($: Engine) {
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   if ((await ui.findAll({ type: 'Text', text: 'live context' })).length === 0) await ui.press({ key: 'stage-context' })
-  const all = (await ui.findAll({ type: 'Text' })).map(t => t.text)
+  // The turns are rows to press; everything else is text.
+  const all = [...(await ui.findAll({ type: 'Text' })).map(t => t.text), ...(await ui.findAll({ type: 'Button' })).filter(b => /^turn-/.test(b.key ?? '')).map(b => b.text)]
   await ui.unmount()
   return all
 }
 
-test('live context is asked for by name: until then nothing is mirrored, and nothing about it is said', async ($, on) => {
+test('live context comes on with hstack, and not before: until /hstack nothing is mirrored and nothing about it is said', async ($, on) => {
   const seen = host(on)
-  await begin($, seen, false)
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
   await $.tool.call({ tool: 'Bash', command: 'ls' })
   await $.turn.complete(END)
   expect(seen.written).toEqual([])
-  expect((await $.prompt.compose(COMPOSE)).sections.map(s => s.id)).toEqual(['intro', 'hstack:stages'])
   expect((await $.tool.check({ tool: 'Write', input: { file_path: MIRROR, content: 'x' } } as never)).decision).toBe('ask')
 
-  // `/hstack context`: the mirror is made, private to the person, and written.
-  const on_ = await $.command.run({ ...COMMAND, args: 'context' })
-  expect(on_.text).toBe(`Live context is on, from the next prompt. Claude may edit ${MIRROR}; what it says becomes the conversation when a turn ends.`)
+  // `/hstack`: hstack is on, and live context with it — it used to wait for
+  // `/hstack context`. The mirror is made, private to the person, and written.
+  const on_ = await $.command.run({ ...COMMAND, args: '' })
+  expect(on_.text).toBe('hstack is on in this session, from the next prompt. Live context is on: Claude may edit the conversation it reads, and so may you, in the Context card (/hstack context off stops that). Pane opened.')
+  await seen.settle()
   expect(seen.ran.some(argv => argv.slice(2).join(' ') === 'live --session s1')).toBe(true)
+  // Asked for again, it is on already: nothing more is said of it.
+  expect((await $.command.run({ ...COMMAND, args: '' })).text).toBe('Pane opened.')
   // It is the original's rendering: a header and a turn's text, nothing else —
   // and the task is not in it. That one is protected, and out of sight.
   expect(turns(seen.mirror())).toEqual(['1 assistant', '2 tool', '3 assistant', '4 user'])
@@ -153,7 +157,15 @@ test('live context is asked for by name: until then nothing is mirrored, and not
   // host's where the original describes its own harness…
   const told = (await $.prompt.compose(COMPOSE)).sections.find(s => s.id === 'hstack:context')?.text ?? ''
   expect(told.startsWith('## Managing your context\n\n**Goal: maximize task success**')).toBe(true)
-  expect(told).toContain('Your context budget is 200000 tokens; each\nresult shows your current size.')
+  // The budget is not said as a number where it is the engine's own: a number
+  // that is learned after the first response changed this sentence, and so
+  // the system prompt, and everything after it was read anew.
+  expect(told).toContain('Your context budget is the size at which Claude Code would compact the conversation by itself; each\nresult shows your current size.')
+  seen.usage.tokens = 90_000
+  seen.auto.threshold = 150_000
+  await $.turn.complete(END)
+  await seen.settle()
+  expect((await $.prompt.compose(COMPOSE)).sections.find(s => s.id === 'hstack:context')?.text).toBe(told)
   expect(told).toContain(`Your conversation is mirrored to \`${MIRROR}\` (refreshed before each\nof your requests). **Free up context by editing that file**`)
   expect(told).toContain('becomes your context when this turn ends')
   expect(told).toContain('`hstack ctx list` prints the turns')
@@ -168,6 +180,12 @@ test('live context is asked for by name: until then nothing is mirrored, and not
   expect(seen.ran.at(-1)?.slice(2)).toEqual(['live', '--session', 's1', '--off'])
   expect((await $.prompt.compose(COMPOSE)).sections.map(s => s.id)).toEqual(['intro', 'hstack:stages'])
   expect((await $.tool.check({ tool: 'Write', input: { file_path: MIRROR, content: 'x' } } as never)).decision).toBe('ask')
+  // Switched off by the person, it stays off: `/hstack` does not bring it back…
+  expect((await $.command.run({ ...COMMAND, args: '' })).text).toBe('Pane opened.')
+  expect((await $.prompt.compose(COMPOSE)).sections.map(s => s.id)).toEqual(['intro', 'hstack:stages'])
+  // …and asking for it by name does.
+  expect((await $.command.run({ ...COMMAND, args: 'context' })).text).toBe(`Live context is on, from the next prompt. Claude may edit ${MIRROR}; what it says becomes the conversation when a turn ends.`)
+  expect((await $.prompt.compose(COMPOSE)).sections.map(s => s.id)).toContain('hstack:context')
 })
 
 test("Claude's edit is reconciled as its command returns, shown at once, and becomes the conversation when the turn ends", async ($, on) => {
@@ -206,8 +224,8 @@ test("Claude's edit is reconciled as its command returns, shown at once, and bec
   expect(waiting.some(t => /^Claude edited it at \d\d:\d\d: ~[\d.]+k → ~\d+ tokens \(1 rewritten, 1 removed\)\. It becomes the conversation when this turn ends\.$/.test(t))).toBe(true)
   // …and lists the context turn by turn: the task first, protected, and what
   // was written in a message's place marked as such.
-  expect(waiting.filter(t => /^\s*(\d+ |task)/.test(t) && !t.includes('turns,')).map(t => t.replace(/\s+/g, ' ').trim().split(' ').slice(0, 3).join(' '))).toEqual(['task 8 Why', '1 ✎ user', '2 assistant 11', '3 user 2', '4 assistant 9'])
-  expect(waiting.some(t => t.startsWith('4 turns, ~') && t.endsWith('1 edit'))).toBe(true)
+  expect(waiting.filter(t => /^\s*(\d+ |task)/.test(t) && !t.includes('turns,')).map(t => t.replace(/\s+/g, ' ').trim().split(' ').slice(0, 3).join(' '))).toEqual(['task 8 Why', '4 assistant 9', '3 user 2', '2 assistant 11', '1 ✎ user'])
+  expect(waiting.some(t => t.startsWith('4 turns, ~') && t.endsWith('1 edit · press a turn to edit'))).toBe(true)
 
   // The turn ends. The edit is handed to the engine as a compaction this
   // plugin answers itself: core's summarizer is never reached.
@@ -216,7 +234,7 @@ test("Claude's edit is reconciled as its command returns, shown at once, and bec
   expect(seen.compactions).toEqual([])
   const applied = await card($)
   expect(applied.some(t => t.endsWith('It is the conversation now.'))).toBe(true)
-  expect(applied.some(t => t.endsWith('1 edit, 1 applied'))).toBe(true)
+  expect(applied.some(t => t.includes('1 edit, 1 applied'))).toBe(true)
 })
 
 test('when the engine compacts by itself, an accepted edit stands in for its summary — where it makes room, and only then', async ($, on) => {
@@ -355,7 +373,7 @@ test('nudges come as the window fills, in the original\'s tiers and words; near 
   const over = await at(199_000)
   expect(over[0]).toBe(`[context: ~199000/197952 tokens — OVER; compact ${MIRROR} now]`)
   expect(over[1]?.startsWith('CONTEXT BUDGET NUDGE (URGENT): You are at 199000/197952 tokens — over 100% of your hard context limit')).toBe(true)
-  expect((await card($)).some(t => /\d+ nudges$/.test(t))).toBe(true)
+  expect((await card($)).some(t => /\d+ nudges · press a turn to edit$/.test(t))).toBe(true)
 })
 
 test('the person can edit the conversation too, in the pane: their edit is reconciled as Claude\'s are', async ($, on) => {
@@ -396,7 +414,7 @@ test('the budget is where the engine would compact by itself, unless the project
   await $.turn.start({ text: 'go', turnId: 't1' })
   await seen.settle()
   expect((await $.tool.call({ tool: 'Bash', command: 'ls' })).context?.[0]).toBe('[context: ~40000/94952 tokens]')
-  expect((await $.prompt.compose(COMPOSE)).sections.find(s => s.id === 'hstack:context')?.text).toContain('Your context budget is 97000 tokens;')
+  expect((await $.prompt.compose(COMPOSE)).sections.find(s => s.id === 'hstack:context')?.text).toContain('Your context budget is the size at which Claude Code would compact the conversation by itself;')
 })
 
 test('a budget the project names is the budget', async ($, on) => {
@@ -674,4 +692,45 @@ test('the conversation changing is on screen as it changes: said when it happens
   const closed = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(((await closed.find({ key: 'stage-context' }))?.text ?? '').includes('conversation')).toBe(false)
   await closed.unmount()
+})
+
+test('the card lists the whole conversation, newest first, and a turn pressed opens the editor on the mirror at that turn', async ($, on) => {
+  const seen = host(on)
+  await begin($, seen)
+  // A long conversation: forty more exchanges than the card used to show.
+  for (let i = 0; i < 20; i++) {
+    seen.transcript.push({ handle: `x${i}a`, role: 'assistant', text: `step ${i}`, toolUses: [] } as never)
+    seen.transcript.push({ handle: `x${i}u`, role: 'user', text: `and then ${i}`, toolUses: [] } as never)
+  }
+  // One of them is a tool's output as tools write it: colour codes, a bell,
+  // a tab. A button's label may hold none of that, and one such line was
+  // enough for the surface to refuse the whole pane.
+  seen.transcript.push({ handle: 'esc-a', role: 'assistant', text: 'ran the linter', toolUses: [] } as never)
+  seen.transcript.push({ handle: 'esc-u', role: 'user', text: '\u001b[31m✗\u001b[0m lint\tfailed\u0007 in 2 files', toolUses: [] } as never)
+  await step($)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  if ((await ui.findAll({ type: 'Text', text: 'live context' })).length === 0) await ui.press({ key: 'stage-context' })
+  const rows = (await ui.findAll({ type: 'Button' })).filter(b => /^turn-\d+$/.test(b.key ?? ''))
+  // Every turn is there — none behind "… earlier turns" — and the newest leads.
+  expect(rows.length).toBe(46)
+  expect(rows[0]?.text.replace(/\s+/g, ' ')).toContain('✗ lint failed in 2 files')
+  // eslint-disable-next-line no-control-regex
+  expect(rows.every(b => !/[\u0000-\u001f\u007f-\u009f]/.test(b.text))).toBe(true)
+  rows.splice(0, 2)
+  expect(rows.map(b => Number((b.key ?? '').slice(5))).slice(0, 3)).toEqual([44, 43, 42])
+  expect(rows.at(-1)?.key).toBe('turn-1')
+  expect((await ui.findAll({ type: 'Text' })).some(t => /earlier turn/.test(t.text))).toBe(false)
+  expect((await ui.findAll({ type: 'Text' })).some(t => /^46 turns, .* · press a turn to edit$/.test(t.text))).toBe(true)
+
+  // Pressed, a turn is the place the editor opens at: the mirror, with that
+  // turn's header named for the editor to put at the top of its window.
+  await ui.press({ key: 'turn-30' })
+  await seen.settle()
+  const editor = await ui.find({ key: 'editor' })
+  expect(editor).toBeDefined()
+  const props = (editor as { props?: { props?: { path?: string; seek?: string; text?: string } } }).props?.props
+  expect(props?.path).toBe(MIRROR)
+  expect(props?.seek).toBe('[[CTX_TURN 30 ')
+  expect(props?.text?.includes('\n[[CTX_TURN 30 role=user]]\nand then 12')).toBe(true)
+  await ui.unmount()
 })

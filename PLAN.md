@@ -72,6 +72,13 @@ tool working on a session they had not asked it into. So the mod registers
 its command and nothing else, and the command hooks look for a mark that
 only `/hstack` writes, by session.
 
+**Live context is on with hstack.** It was a switch of its own, `/hstack
+context`, on the reasoning that it changes what a session is and not only
+what is checked at its end. The person it was built for said it should not
+have to be asked for: `/hstack` now switches it on, `/hstack context off`
+stops it for the session, and a session where it was stopped is left that
+way until it is asked for by name.
+
 **An editor of its own, with the window.** The surface's text field is a
 prompt box: Enter submits, a submitted field is emptied, a long line
 collapses the rest. The editor is a drawing module instead — wrapped lines,
@@ -173,7 +180,7 @@ while the engine compacted at a hundred thousand, and the readout said
 
 ## Verified, and how
 
-- 161 engine tests (one of them the viewer's page in a real browser), 82
+- 161 engine tests (one of them the viewer's page in a real browser), 84
   pane tests — 12 of them the port against the original — and 9 fixture
   tests in a real browser: all of hstack's own checks, run with
   `hstack check --all`
@@ -339,6 +346,31 @@ while the engine compacted at a hundred thousand, and the readout said
   was given that edit — 130k to 65k, no summary written — and Claude went
   on to run the three remaining commands and answer. What it was told
   after each was `[context: ~65251/94952 tokens]`, with no nudge
+- the prompt cache across an edit, measured from the usage each response
+  reports, with the system prompt held still: an edit two turns from the
+  end, 72,690 tokens read from cache and 3,498 written at the next
+  request; an edit at the first turn of a conversation thirty messages
+  long, 27,957 read (tools and system prompt) and 48,319 written — the
+  whole conversation, including what came before the edit, because the
+  cache is looked for at most twenty positions back from the request's
+  last block. The request after that read 74,770 again
+- a sentence of hstack's own that broke the cache once a session, found
+  by the same measurement: "Your context budget is the model's context
+  window" became "… is 967000 tokens" when the engine's compaction point
+  was learned after the first response, and every token after it — 36k of
+  prompt, and the conversation — was written to the cache again. It is now
+  said in words that do not change
+- `/hstack` alone in a fresh session, live: "Live context is on: Claude may
+  edit the conversation it reads, and so may you"; after a turn of nine
+  commands the card listed all twenty turns, newest first; the wheel over
+  the docked pane scrolled through them; turn 6, pressed, opened the editor
+  with `[[CTX_TURN 6 role=tool]]` on its first row; " (read by hand)" typed
+  there and saved was applied when the next turn ended, and asked what the
+  file had said Claude answered `file 3 says: token-3 (read by hand)`
+- `/hstack` in a session where the pane was drawn nowhere, live: it had
+  answered "Pane opened." twice to a person looking at no pane; with the
+  engine's record of the pane read, and a stuck pane taken down and asked
+  for again, the next `/hstack` drew it
 - the conversation changing on screen, live: the card opened by one click
   and not touched again. Mid-turn, while Claude's next command was still
   running, the row read `conversation ~331 ✎ Claude 10:46, ~6.4k → ~192`,
@@ -375,6 +407,12 @@ while the engine compacted at a hundred thousand, and the readout said
   seen to, in one or two runs with one model; when the question could be
   answered from what was already read, it answered instead
 - the announcement of an edit on surfaces other than the terminal
+- what becomes of the model's thinking blocks that follow an edit: the API
+  ties them to the conversation they were written in, and an edited
+  history can make later ones unreadable. No request failed after any
+  replacement in these runs; whether blocks were dropped was not looked at
+- the research code's Suffix Cache Reuse: it is a change to the serving
+  engine, for models one hosts, and none of it is here
 - the viewer's screens while a journey is still running: they arrive when it
   ends, since the film is handed over as an attachment
 - a save refused because the file changed underneath, or because it would

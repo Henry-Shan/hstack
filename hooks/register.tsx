@@ -72,6 +72,9 @@ const isPaused = atom({ plugin: 'hstack', key: 'isPaused' } as const, false)
 const isDismissed = atom({ plugin: 'hstack', key: 'isDismissed' } as const, false)
 // Off until the person asks for it in this session: see `/hstack` below.
 const isOn = atom({ plugin: 'hstack', key: 'isOn' } as const, false)
+// Live context comes on with hstack. Not in a session where the person
+// switched it off: there it stays off until they ask for it by name.
+const isContextOff = atom({ plugin: 'hstack', key: 'isContextOff' } as const, false)
 // Live context: the same value live.ts keeps. Named here as well because a
 // module's reads are checked against the atoms written in its own file.
 const NO_CONTEXT: HstackContext = { isOn: false, applied: 0 }
@@ -608,14 +611,17 @@ async function load($: Engine, file: { label: string; path: string }): Promise<v
  * The files Claude works under are the ones a person most wants to correct
  * the moment they see what Claude did with them.
  */
-async function edit($: Engine, file: { label: string; path: string }): Promise<void> {
+async function edit($: Engine, file: { label: string; path: string }, seek?: string): Promise<void> {
   await load($, file)
   const now = (await read($, docs))[file.path]
   if (now === undefined || (now.isProblem === true && now.text === '')) return
   if (drafts.has(file.path) && drafts.get(file.path) !== now.text) {
     await update($, docs, all => ({ ...all, [file.path]: { ...now, note: 'unsaved changes from before are still here' } }))
   }
-  await update($, stages, s => ({ ...s, selected: 'context' as const, file: file.path, isEditing: true }))
+  await update($, stages, s => {
+    const { seek: _seek, ...rest } = s
+    return { ...rest, selected: 'context' as const, file: file.path, isEditing: true, ...(seek !== undefined ? { seek } : {}) }
+  })
   // The keys have to reach the editor, and by themselves they do not. Pressed
   // with the keyboard, the focus stays on a button that is no longer there;
   // pressed with the mouse — which is how the person this was built for
@@ -799,7 +805,7 @@ async function undo($: Engine, path: string): Promise<void> {
 /** Back from the editor to reading the layers. What was typed and not saved is kept. */
 async function shut($: Engine): Promise<void> {
   await update($, stages, s => {
-    const { isEditing: _isEditing, file: _file, ...rest } = s
+    const { isEditing: _isEditing, file: _file, seek: _seek, ...rest } = s
     return rest
   })
   // The window was taken for the editing: it is given back with it.
@@ -892,6 +898,55 @@ async function sizing($: Engine): Promise<{ policy: Policy; size: Size }> {
   // where the engine never does.
   const limit = used?.threshold ?? used?.window
   return { policy: facts?.context ?? {}, size: { ...(used?.tokens !== undefined ? { tokens: used.tokens } : {}), ...(limit !== undefined ? { window: limit } : {}), ...(used?.threshold !== undefined ? { threshold: used.threshold } : {}) } }
+}
+
+/** A line of someone's text as a label can hold it: escape sequences gone, every other control character a space. */
+function plain(text: string): string {
+  // eslint-disable-next-line no-control-regex
+  return text.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '').replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
+}
+
+/**
+ * Open the pane because the person asked for it, and say what came of that.
+ *
+ * `/hstack` used to answer "Pane opened." whatever the engine said, and in a
+ * session nobody had open in a terminal it said so twice to a person looking
+ * at no pane. The engine knows whether anything draws it, and why not.
+ */
+async function openPane($: Engine): Promise<{ isDrawn: boolean; text: string }> {
+  try {
+    let opened = await $.ui.open({ id: PANE, title: TITLE })
+    let mine = await ownPane($)
+    // Open in the engine's record and drawn nowhere, or behind something
+    // else: taken down and asked for again, once. Opening an id that is
+    // already open only retitles it, which leaves a pane that is stuck where
+    // it was — seen in a session a day old whose module had been reloaded
+    // many times.
+    if (!opened.isPlaced || (mine !== undefined && (!mine.isPlaced || !mine.isShown))) {
+      try {
+        await $.ui.close({ id: PANE })
+      } catch {
+        /* it was not open */
+      }
+      opened = await $.ui.open({ id: PANE, title: TITLE })
+      mine = await ownPane($)
+    }
+    if (!opened.isPlaced) return { isDrawn: false, text: `The pane is open, but nothing is drawing it here: ${opened.reason}` }
+    if (mine !== undefined && !mine.isPlaced) return { isDrawn: false, text: 'The pane is open, but the engine says it is not drawn on any surface.' }
+    if (mine !== undefined && !mine.isShown) return { isDrawn: false, text: 'The pane is open, but behind another pane: it is a tab there.' }
+    return { isDrawn: true, text: 'Pane opened.' }
+  } catch (err) {
+    return { isDrawn: false, text: `The pane could not be opened: ${err instanceof Error ? err.message : String(err)}` }
+  }
+}
+
+/** The engine's own record of this plugin's pane, where it keeps one. */
+async function ownPane($: Engine): Promise<{ isPlaced: boolean; isShown: boolean } | undefined> {
+  try {
+    return (await $.ui.panes()).find(pane => pane.id === PANE)
+  } catch {
+    return undefined
+  }
 }
 
 /** Is live context on, in a session hstack is on in? */
@@ -1032,16 +1087,30 @@ export const register: Register = on => {
     // switch, off until asked for: it changes what a session is, not only
     // what is checked at its end.
     if (arg === 'context' || arg === 'context on' || arg === 'context off') {
+      await update($, isContextOff, () => arg === 'context off')
       const { policy, size } = await sizing($)
       const path = await switchLive($, arg !== 'context off', engine($), policy, size)
       await update($, isDismissed, () => false)
-      await $.ui.open({ id: PANE, title: TITLE })
-      if (arg === 'context off') return { text: 'Live context is off: the conversation is the engine\'s alone again.' }
+      const pane = await openPane($)
+      const unseen = pane.isDrawn ? '' : ` ${pane.text}`
+      if (arg === 'context off') return { text: `Live context is off: the conversation is the engine's alone again.${unseen}` }
+      if (path !== null && !pane.isDrawn) return { text: `Live context is on, from the next prompt. Claude may edit ${path}; what it says becomes the conversation when a turn ends.${unseen}` }
       return { text: path === null ? 'Live context could not be switched on: the mirror could not be made.' : `Live context is on, from the next prompt. Claude may edit ${path}; what it says becomes the conversation when a turn ends.` }
     }
     // Asking for it by name is the person saying they want the pane back.
     await update($, isDismissed, () => false)
-    await $.ui.open({ id: PANE, title: TITLE })
+    // Live context comes with hstack: it used to wait for `/hstack context`,
+    // and the person it was built for said it should not have to be asked
+    // for. Switched off in this session, it waits to be asked back.
+    let live = ''
+    if (!(await read($, context)).isOn && !(await read($, isContextOff))) {
+      // The window is read first: just switched on, hstack has no reading
+      // yet, and the mirror's first status would say there is no budget.
+      await meter($, true)
+      const { policy, size } = await sizing($)
+      if ((await switchLive($, true, engine($), policy, size)) !== null) live = ' Live context is on: Claude may edit the conversation it reads, and so may you, in the Context card (/hstack context off stops that).'
+    }
+    const pane = await openPane($)
     if (!wasOn) {
       void sync($)
       void meter($, true)
@@ -1050,7 +1119,7 @@ export const register: Register = on => {
       await setPaused($, arg === 'pause')
       return { text: arg === 'pause' ? 'The gate is paused for this checkout.' : 'The gate is back on.' }
     }
-    return { text: wasOn ? 'Pane opened.' : 'hstack is on in this session, from the next prompt. Pane opened.' }
+    return { text: wasOn ? `${pane.text}${live}` : `hstack is on in this session, from the next prompt.${live} ${pane.text}` }
   })
 
   // A turn of Claude's own — not a slash command, which starts none. The facts
@@ -1210,11 +1279,19 @@ export const register: Register = on => {
     // LIVE CONTEXT, where it is on: how the file works, said once.
     const held = await read($, context)
     if (held.isOn && held.path !== undefined) {
-      const { policy, size } = await sizing($)
-      const budget = policy.budget ?? size.window
+      const { policy } = await sizing($)
       // The original's own instructions, with this host's words where they
       // describe the research harness and not the method.
-      sections.push({ id: 'hstack:context', text: managingContext({ contextBudget: budget !== undefined ? `${budget} tokens` : 'the model\'s context window', ctxFile: held.path, host: HOST_WORDS }), scope: 'session' as const })
+      //
+      // The budget is said as a number only where the project names one.
+      // Where it is the engine's own compaction point it was a number too,
+      // and that number is not known until a session's first response: the
+      // sentence changed after the first turn, and with it the system prompt,
+      // so that every token after it — the rest of the prompt and the whole
+      // conversation — was read anew, once a session. Measured: 36k tokens
+      // written to the cache again. These words do not change, and each
+      // result carries the number.
+      sections.push({ id: 'hstack:context', text: managingContext({ contextBudget: policy.budget !== undefined ? `${policy.budget} tokens` : 'the size at which Claude Code would compact the conversation by itself', ctxFile: held.path, host: HOST_WORDS }), scope: 'session' as const })
     }
     return sections.length === composed.sections.length ? composed : { sections }
   })
@@ -1649,7 +1726,6 @@ export const register: Register = on => {
     // last, with what was written in a message's place marked: that mark is
     // where the context is no longer what was said but what was kept of it.
     const held = await read($, context)
-    const SHOWN_TURNS = 12
     const liveBody = () => {
       const last = held.last
       const who = last?.by === 'you' ? 'You' : 'Claude'
@@ -1666,10 +1742,15 @@ export const register: Register = on => {
               : `${who} edited it at ${when}: ${sizes}. ${last.state === 'applied' ? (last.via === 'window' ? 'It is the conversation now: when the window filled mid-turn, it stood in for the summary the engine would have written.' : 'It is the conversation now.') : who === 'You' ? 'It becomes the conversation when the next turn ends.' : 'It becomes the conversation when this turn ends.'}`
       // The task is protected and out of the mirror: it leads the list, unnumbered.
       const task = (held.turns ?? []).find(t => t.n === 0)
+      // Every turn the card was given, newest first: what is moving is at
+      // the top, and scrolling goes back through the conversation. It was
+      // the last twelve, under "… 138 earlier turns", which could be neither
+      // scrolled to nor pressed.
       const turns = (held.turns ?? []).filter(t => t.n !== 0)
-      const tail = turns.slice(-SHOWN_TURNS)
+      const tail = [...turns].reverse()
       const earlier = (held.count ?? turns.length) - tail.length
-      const wide = String(tail.at(-1)?.n ?? 1).length
+      const wide = String(tail[0]?.n ?? 1).length
+      const room = Math.max(20, (isWide ? across - RAIL - 3 : across) - 6)
       // What the original's environment has counted: edits applied (the ones
       // that moved more than a line's worth), ones that grew the context, ones
       // refused, and the nudges given.
@@ -1694,8 +1775,8 @@ export const register: Register = on => {
               </Box>
             )}
           </Box>
-          {!held.isOn && quiet('Off. /hstack context lets Claude edit the conversation it reads: shorten what it has used, keep what it needs.')}
-          {held.isOn && quiet(`${count(held.count ?? turns.length, 'turn')}, ~${short(held.tokens ?? 0)} tokens${counted !== '' ? `, ${counted}` : ''}`)}
+          {!held.isOn && quiet('Off. /hstack context switches it back on: Claude may then edit the conversation it reads, and so may you.')}
+          {held.isOn && quiet(`${count(held.count ?? turns.length, 'turn')}, ~${short(held.tokens ?? 0)} tokens${counted !== '' ? `, ${counted}` : ''}${tail.length > 0 ? ' · press a turn to edit' : ''}`)}
           {held.isOn && came !== undefined && (
             <Text color={last?.state === 'rejected' || last?.state === 'void' ? 'warning' : undefined} wrap="wrap">
               {came}
@@ -1708,14 +1789,20 @@ export const register: Register = on => {
                 : `At ${new Date(held.limit.at).toTimeString().slice(0, 5)} the window filled with no edit of Claude's to make room: its ${count(held.limit.dropped, 'newest turn')} ${held.limit.dropped === 1 ? 'was' : 'were'} rolled back (retry ${held.limit.retry} of ${held.limit.of}) and it was told to condense.`}
             </Text>
           )}
-          {held.isOn && task !== undefined && quiet(`${' '.repeat(wide)}   ${'task'.padEnd(11)} ${short(task.tokens).padStart(5)}  ${task.says}`)}
-          {held.isOn && earlier > 0 && quiet(`… ${count(earlier, 'earlier turn')}`)}
+          {held.isOn && task !== undefined && quiet(`${' '.repeat(wide)}   ${'task'.padEnd(11)} ${short(task.tokens).padStart(5)}  ${plain(task.says)}`)}
           {held.isOn &&
             tail.map(t => (
-              <Text wrap="truncate-end" dimColor={t.isNote !== true}>
-                {`${String(t.n).padStart(wide)} ${t.isNote === true ? '✎' : ' '} ${t.role.slice(0, 11).padEnd(11)} ${short(t.tokens).padStart(5)}  ${t.says}`}
-              </Text>
+              // A turn is a way in: pressed, the editor opens on the mirror
+              // with that turn at the top of the window.
+              <Button key={`turn-${t.n}`} plain dimColor={t.isNote !== true} onPress={() => edit($, { label: 'live context', path: held.path ?? '' }, `[[CTX_TURN ${t.n} `)}>
+                {/* A button's label may hold no control character, and a
+                    tool's output is full of them — an escape code at the
+                    start of a line was enough for the surface to refuse the
+                    whole pane. */}
+                {`${String(t.n).padStart(wide)} ${t.isNote === true ? '✎' : ' '} ${t.role.slice(0, 11).padEnd(11)} ${short(t.tokens).padStart(5)}  ${plain(t.says)}`.slice(0, room)}
+              </Button>
             ))}
+          {held.isOn && earlier > 0 && quiet(`… ${count(earlier, 'earlier turn')}: in the editor`)}
         </Box>
       )
     }
@@ -1735,7 +1822,10 @@ export const register: Register = on => {
     const rowsOf = (text: string) => text.split('\n').reduce((n, line) => n + Math.max(1, Math.ceil(line.length / cardCols)), 0)
     const above = isWide ? 4 : (isTerminal ? 2 : 1) + (used !== null ? 1 : 0) + 3 + (hasBrowser ? 1 : 0) + 4
     const starts: number[] = []
-    let drawn = above
+    // The conversation is drawn above the layers, a row a turn: without it
+    // the note said "100% viewed" a screen before the first layer.
+    const turnRows = held.isOn ? 3 + (held.turns ?? []).length + (held.last !== undefined ? 2 : 0) + (held.limit !== undefined ? 2 : 0) : 0
+    let drawn = above + turnRows
     for (const f of files) {
       starts.push(drawn)
       drawn += 2 + rowsOf(textOf(f).slice(0, SHOWN)) + (all[f.path]?.note !== undefined ? 1 : 0)
@@ -1773,6 +1863,7 @@ export const register: Register = on => {
                   saved: editing.saved ?? 0,
                   columns: cardCols,
                   rows: editorRows,
+                  ...(st.seek !== undefined ? { seek: st.seek } : {}),
                   ...(drafts.has(editing.path) && drafts.get(editing.path) !== editing.text ? { draft: drafts.get(editing.path) } : {}),
                 }}
               />
@@ -1810,13 +1901,11 @@ export const register: Register = on => {
         </Box>
       ) : (
         <Box flexDirection="column">
-          {/* The conversation first, where it is Claude's to edit: of all the
-              layers it is the one that moves while one watches. */}
-          {held.isOn && liveBody()}
-          {files.length === 0 && quiet('no CLAUDE.md here')}
-          {/* The layers by name: a press brings one to the top of the window. */}
-          {files.length > 1 && (
-            <Box flexDirection="row" flexWrap="wrap" columnGap={3}>
+          {/* The layers by name: a press brings one to the top of the window.
+              First in the card: with the conversation listed whole, the
+              layers are a long way down. */}
+          {(files.length > 1 || (held.isOn && files.length > 0)) && (
+            <Box key="layers" flexDirection="row" flexWrap="wrap" columnGap={3}>
               {files.map((f, i) => (
                 <Button key={`file-${i}`} plain dimColor onPress={() => jump($, `layer-${i}`)}>
                   {layerOf(f)}
@@ -1824,6 +1913,10 @@ export const register: Register = on => {
               ))}
             </Box>
           )}
+          {/* The conversation first, where it is Claude's to edit: of all the
+              layers it is the one that moves while one watches. */}
+          {held.isOn && liveBody()}
+          {files.length === 0 && quiet('no CLAUDE.md here')}
           {files.map((f, i) => {
             const held = all[f.path]
             const text = textOf(f)

@@ -120,11 +120,17 @@ function host(on: On, stream: (argv: readonly string[]) => string, project: obje
   const answers = { journeys: 'null', project: JSON.stringify(project) }
   const keeping = { fails: false }
   on('command.register', () => ({ value: { command: 'hstack' } }))
+  // Whether a surface draws the pane: it does, unless a test says why not —
+  // `reason`, the engine's word for an open that is drawn nowhere; `stuck`,
+  // a pane the engine holds open but shows nowhere until it is taken down.
+  const seat: { reason?: string; stuck?: boolean } = {}
+  const closed: string[] = []
   on('ui.open', (_, e) => {
     opened.push(e.id)
     opens.push({ ...(e.columns !== undefined ? { columns: e.columns } : {}), ...(e.placement !== undefined ? { placement: e.placement } : {}), ...(e.focus === true ? { focus: true } : {}) })
-    return { value: { isPlaced: true } }
+    return { value: seat.reason !== undefined ? { isPlaced: false, reason: seat.reason } : { isPlaced: true } }
   })
+  on('ui.panes', () => ({ value: opened.length > closed.length ? [{ id: opened.at(-1) ?? '', title: 'hstack', isShown: seat.stuck !== true, isFocused: false, isPlaced: seat.reason === undefined }] : [] }))
   // The status line's own figures: a third of a 200k window, to begin with.
   const context = { tokens: 68_000, window: 200_000, percent: 34 }
   // Asked for the breakdown, it also says what the window holds: the parts,
@@ -180,7 +186,12 @@ function host(on: On, stream: (argv: readonly string[]) => string, project: obje
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.cwd', () => ({ value: '/repo' }))
   on('session.id', () => ({ value: 's1' }))
-  on('ui.close', () => ({ value: undefined }))
+  on('ui.close', (_, e) => {
+    closed.push(e.id)
+    // Taken down, a stuck pane is stuck no longer: the next open seats it.
+    seat.stuck = false
+    return { value: undefined }
+  })
   on('classic.Stop', () => ({}))
   on('classic.InstructionsLoaded', () => ({}))
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
@@ -205,7 +216,7 @@ function host(on: On, stream: (argv: readonly string[]) => string, project: obje
   // Runs are started unawaited, so that the end of a turn is not held up by
   // drawing. `settle` is the step between starting one and looking at it.
   const clock = mock.clock(on)
-  return { spawned, ran, statuses, opened, opens, context, disk, written, windowFiles, keeping, answers, hold, settle: () => clock.settle() }
+  return { spawned, ran, statuses, opened, opens, seat, closed, context, disk, written, windowFiles, keeping, answers, hold, settle: () => clock.settle() }
 }
 
 const STOP = { session_id: 's1', cwd: '/repo', stop_hook_active: false } as const
@@ -1295,4 +1306,27 @@ test('a new session gets the command and nothing else, until /hstack is typed in
   await seen.settle()
   expect(seen.spawned.length).toBe(spawned)
   expect(await compose()).toEqual(['intro'])
+})
+
+test('/hstack says whether the pane is drawn: the engine\'s reason when it is not, and a pane stuck out of sight is taken down and seated again', async ($, on) => {
+  const seen = host(on, () => PASSING)
+  await begin($, seen)
+  // Drawn: said in two words, and nothing is taken down to say it.
+  expect((await $.command.run({ ...COMMAND, args: '' })).text).toBe('Pane opened.')
+  expect(seen.closed).toEqual([])
+
+  // Open in the engine's record, shown nowhere — the pane a long session was
+  // left with, to which "/hstack" answered "Pane opened." twice. It is taken
+  // down and asked for again, and only then called opened.
+  seen.seat.stuck = true
+  const before = seen.opened.length
+  expect((await $.command.run({ ...COMMAND, args: '' })).text).toBe('Pane opened.')
+  expect(seen.closed.length).toBe(1)
+  expect(seen.opened.length).toBe(before + 2)
+
+  // Nothing here draws panes: the engine's own reason, not "opened".
+  seen.seat.reason = 'no-surface: no page is attached to this session'
+  expect((await $.command.run({ ...COMMAND, args: '' })).text).toBe('The pane is open, but nothing is drawing it here: no-surface: no page is attached to this session')
+  // The same is said by the other forms of the command that open the pane.
+  expect((await $.command.run({ ...COMMAND, args: 'context off' })).text).toBe("Live context is off: the conversation is the engine's alone again. The pane is open, but nothing is drawing it here: no-surface: no page is attached to this session")
 })

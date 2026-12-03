@@ -265,6 +265,13 @@ hstack                                           verified
   context stopped being a record and became something edited, and a person
   should be able to see every such place. Off, it is one quiet line at the
   end of the card saying how to ask for it.
+- **The conversation is listed whole, and a turn is a way in.** The card
+  first showed the last twelve turns under "… 138 earlier turns": the person
+  it was built for wanted to scroll it and edit it where it is. Every turn
+  the drawing can hold (two hundred) is a row, newest first, so that what is
+  moving is at the top and scrolling goes back; a row pressed opens the
+  editor on the mirror with that turn leading the window. The layers' names
+  moved to the top of the card, since the layers are now a long way down.
 - **The conversation changing is seen without asking.** With live context
   on, the Context row itself says how big the conversation is and who last
   edited it, when, and from what size to what; each edit, and each thing

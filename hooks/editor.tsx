@@ -27,6 +27,8 @@ export type EditorProps = {
   /** The room the hooks module is giving it, for the first drawing: the surface has not measured yet. */
   columns: number
   rows: number
+  /** Where to open: the first line that begins with this is put at the top, with the cursor on it. */
+  seek?: string
 }
 
 type State = {
@@ -143,7 +145,10 @@ const Editor: ClientModule<EditorProps, State> = (props, surface) => {
       ? { ...held, saved: props.saved, isDirty: held.saved === props.saved ? held.isDirty : false }
       : (() => {
           const lines = (props.draft ?? props.text).split('\n')
-          return { path: props.path, loaded: props.loaded, saved: props.saved, lines, row: 0, col: 0, top: 0, isDirty: props.draft !== undefined && props.draft !== props.text }
+          // Opened at a place — a turn pressed in the card: that line leads
+          // the window. A `top` past the cursor is brought back to it below.
+          const found = props.seek !== undefined && props.seek !== '' ? lines.findIndex(line => line.startsWith(props.seek ?? '')) : -1
+          return { path: props.path, loaded: props.loaded, saved: props.saved, lines, row: Math.max(0, found), col: 0, top: found > 0 ? Number.MAX_SAFE_INTEGER : 0, isDirty: props.draft !== undefined && props.draft !== props.text }
         })()
 
   const width = Math.max(10, (surface.columns > 0 ? surface.columns : props.columns) - 1)

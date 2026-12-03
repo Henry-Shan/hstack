@@ -55,7 +55,7 @@ This runs every check once. It may take a while and may report failures; that is
 
 ## 6. Tell them what happens now
 
-Installed, hstack does nothing by itself. Typing `/hstack` in a session switches it on for that session and opens the pane: from then on, when Claude leaves edits behind, the checks for those files run by themselves and a new failure is sent back to be fixed. `/hstack off` switches it off again; `/hstack pause` switches only the gate off, for this checkout. `/hstack context` is a separate switch: it lets Claude edit the conversation it reads (see the README's "Live context").
+Installed, hstack does nothing by itself. Typing `/hstack` in a session switches it on for that session and opens the pane: from then on, when Claude leaves edits behind, the checks for those files run by themselves and a new failure is sent back to be fixed. `/hstack off` switches it off again; `/hstack pause` switches only the gate off, for this checkout. Live context comes on with it — Claude may then edit the conversation it reads, and so may you, in the Context card; `/hstack context off` stops that for the session and `/hstack context` brings it back.
 
 ## Optional companions
 

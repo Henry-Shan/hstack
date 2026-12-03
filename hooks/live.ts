@@ -164,9 +164,10 @@ async function write($: Engine, policy: Policy, size: Size): Promise<void> {
       /* the mirror is what matters */
     }
   }
-  // The card shows the newest turns; a long conversation is not drawn whole.
+  // The card lists the conversation to be scrolled through: the task, and
+  // the newest turns up to what one drawing can hold.
   const turns = listed(doc, rows)
-  await update($, context, s => ({ ...s, tokens, status, turns: turns.slice(-60), count: turns.length - doc.protect }))
+  await update($, context, s => ({ ...s, tokens, status, turns: [...turns.filter(t => t.n === 0), ...turns.filter(t => t.n !== 0).slice(-LISTED)], count: turns.length - doc.protect }))
 }
 
 /** What came of reading the mirror back: nothing, or the original's note and where the edit stands. */
@@ -402,6 +403,9 @@ export async function answer($: Engine, e: SessionCompactInput, next: (e: Sessio
   if (!mine) tell($, "The window is full: Claude's own edit of its context stands in for the engine's summary")
   return { messages, tokensBefore: before, tokensAfter: tokens }
 }
+
+/** How many turns the card is given: a drawing holds a hundred thousand characters, and the layers are in it too. */
+export const LISTED = 200
 
 const LEDGER = /^\[context note\]\n\[SYSTEM NOTICE — CONTEXT LIMIT HIT/
 
