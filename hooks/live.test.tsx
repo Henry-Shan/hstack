@@ -403,3 +403,53 @@ test('a budget the project names is the budget', async ($, on) => {
   expect(said[0]).toBe('[context: ~40000/57952 tokens]')
   expect(said[1]?.startsWith('CONTEXT BUDGET NUDGE: context is at ~50% of your 60000-token budget (40000 tokens).')).toBe(true)
 })
+
+test("at the limit with no edit waiting, a project that asks for it gets the original's roll-back: the newest turns gone, a ledger in their place", async ($, on) => {
+  const seen = host(on, { retryOnLimit: 2 })
+  // Three files read whole, forty thousand tokens each, and the window is full.
+  const big = (name: string) => `${name}: ${'x'.repeat(160_000)}`
+  seen.transcript.splice(0, seen.transcript.length,
+    user('Read a.txt, b.txt and c.txt and tell me what they have in common.', 'h1'),
+    calls('t1', { command: 'cat a.txt' }, 'h2'), result('t1', big('a'), 'h3'),
+    calls('t2', { command: 'cat b.txt' }, 'h4'), result('t2', big('b'), 'h5'),
+    calls('t3', { command: 'cat   c.txt' }, 'h6'), result('t3', big('c'), 'h7'),
+  )
+  seen.usage.tokens = 199_000
+  await begin($, seen)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await seen.settle()
+  const compact = async () => (await $.session.compact({ trigger: 'auto', messages: seen.transcript } as never)).messages ?? []
+
+  // The engine reaches its threshold mid-turn. Nothing of Claude's is
+  // waiting, so there is no edit to stand in — and the engine's summarizer
+  // is not reached either: the newest turn is rolled back, the call with its
+  // result, as far as leaves room to compact in.
+  const first = await compact()
+  expect(seen.compactions).toEqual([])
+  expect(first.map(m => m.handle ?? 'written')).toEqual(['h1', 'written', 'h2', 'h3', 'h4', 'h5'])
+  // What stands just after the task is the original's notice, in its words,
+  // with the command whose output overflowed named so that it is not simply run again.
+  const notice = first[1]?.text ?? ''
+  expect(notice).toMatch(/^\[context note\]\n\[SYSTEM NOTICE — CONTEXT LIMIT HIT \(retry 1\/2\)\] Your context crossed the 200000-token limit, so your 2 most recent turn\(s\) were ROLLED BACK and are gone — that work is no longer in your context and cannot be recovered \(2 turn\(s\) lost so far\)\. You are now at ~\d+\/197952 tokens, which leaves room for exactly one thing: CONDENSE YOUR CONTEXT THIS TURN and do nothing else\. Replace stale regions with short summaries\.\n/)
+  expect(notice.endsWith('if you need one, make it print far less (head/grep/count instead of dumping):\n  - cat c.txt')).toBe(true)
+  expect((await card($)).some(t => /^At \d\d:\d\d the window filled with no edit of Claude's to make room: its 2 newest turns were rolled back \(retry 1 of 2\) and it was told to condense\.$/.test(t))).toBe(true)
+
+  // Again, and the retries are counted and the turns lost added up…
+  const second = await compact()
+  expect(second[1]?.text).toContain('CONTEXT LIMIT HIT (retry 2/2)')
+  expect(second[1]?.text).toContain('(4 turn(s) lost so far)')
+  expect(seen.compactions).toEqual([])
+  // …and with none left, the engine summarizes: this host's end of the line.
+  expect((await compact()).map(m => m.text)).toEqual(['Summary written by the engine.'])
+  expect(seen.compactions).toEqual([{ trigger: 'auto', messages: 7 }])
+})
+
+test('with retries to spend, an edit of Claude\'s that makes room is still what stands in', async ($, on) => {
+  const seen = host(on, { retryOnLimit: 2 })
+  await begin($, seen)
+  seen.disk.set(MIRROR, collapse(seen.mirror(), 1, 2, 'grep done: parser.py:142 splits on commas inside quotes.'))
+  await $.tool.call({ tool: 'Bash', command: "hstack ctx collapse 1-2 <<'NOTE'\ngrep done\nNOTE" })
+  const done = await $.session.compact({ trigger: 'auto', messages: seen.transcript } as never)
+  expect((done.messages ?? []).map(m => m.handle ?? `${m.role}: ${m.text}`)).toEqual(['h1', 'user: [context note]\ngrep done: parser.py:142 splits on commas inside quotes.', 'h4', 'h5'])
+  expect(seen.compactions).toEqual([])
+})

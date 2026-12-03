@@ -48,7 +48,7 @@ const OFF: HstackContext = { isOn: false, applied: 0 }
 export const context = atom({ plugin: 'hstack', key: 'context' } as const, OFF, { shape: 'context-2' })
 
 /** What a project may say about it, in `.hstack.json` under `context`. */
-export type Policy = { budget?: number; reminders?: readonly number[]; gate?: 'fit' | 'shrink' }
+export type Policy = { budget?: number; reminders?: readonly number[]; gate?: 'fit' | 'shrink'; retryOnLimit?: number }
 /** How full the window is, by the engine's own count. */
 export type Size = { tokens?: number; window?: number }
 
@@ -83,9 +83,13 @@ const dirOf = (path: string): string => path.slice(0, Math.max(0, path.lastIndex
  * session and with the counts they have kept so far. Made anew each time:
  * what they remember lives in the session's state, which outlasts a reload.
  */
-function harness(state: HstackContext, policy: Policy, size: Size, protect: number): { budget: BudgetController; env: ContextEnv } {
+function harness(state: HstackContext, policy: Policy, size: Size, protect: number, retries = 0): { budget: BudgetController; env: ContextEnv } {
   const budgetTokens = policy.budget ?? size.window ?? 0
-  const budget = new BudgetController({ budgetTokens, nudgeRatios: policy.reminders ?? NUDGE_RATIOS, persistentNudgeRatio: 'adaptive', protectPrefix: protect })
+  // `retries` is the original's max_num_retry_on_limit. It is given only where
+  // a roll-back can really be carried out — at the engine's own compaction —
+  // and is nought everywhere else, so that a check made after a tool call
+  // never spends a retry it cannot act on.
+  const budget = new BudgetController({ budgetTokens, nudgeRatios: policy.reminders ?? NUDGE_RATIOS, persistentNudgeRatio: 'adaptive', protectPrefix: protect, maxNumRetryOnLimit: retries })
   // The original's session ends at the limit. This one does not: the engine
   // summarizes. The two sentences that say what happens are this host's.
   budget.overflowConsequence = 'if you cross the limit Claude Code summarizes the whole conversation itself, and what you would have kept is its to choose'
@@ -176,7 +180,8 @@ async function taken($: Engine, by: 'claude' | 'you', command: string, returnCod
   const outside = size.tokens !== undefined ? Math.max(0, size.tokens - countTokens(was.doc.messages)[0]) : 0
   const limit = budget.strictTarget ? Math.max(0, budget.strictTarget - outside) : 0
   const r = env.reconcile({ command, messages: was.doc.messages, rendered: was.doc.text, readBack, returnCode, limit })
-  await update($, context, s => ({ ...s, env: env.state() }))
+  // An applied edit is noted by the budget too: a compaction that really happened.
+  await update($, context, s => ({ ...s, env: env.state(), budget: budget.state() }))
   if (r.note === '') return null
   const note = r.note.replace(/^\n/, '')
   const at = await $.clock.now()
@@ -304,7 +309,7 @@ const sizeOf = (items: readonly Item[], rows: readonly Row[]): number => countTo
  * makes room. A `/compact` the person typed asks for the engine's summary and
  * gets it; so does anything in a subagent.
  */
-export async function answer($: Engine, e: SessionCompactInput, next: (e: SessionCompactInput) => Promise<SessionCompactResult>): Promise<SessionCompactResult> {
+export async function answer($: Engine, e: SessionCompactInput, next: (e: SessionCompactInput) => Promise<SessionCompactResult>, policy: Policy = {}, size: Size = {}): Promise<SessionCompactResult> {
   const state = await read($, context)
   // This plugin's own hand-over: the engine names the trigger `plugin`; a
   // host that names none is still answering the call made a moment ago.
@@ -328,8 +333,16 @@ export async function answer($: Engine, e: SessionCompactInput, next: (e: Sessio
   const isRoom = items !== null && state.pending !== undefined && sizeOf(items, rows) <= 0.8 * before
   if (items === null || state.pending === undefined || (!mine && !isRoom)) {
     // Nothing of the reader's to put in the summary's place. Its own
-    // hand-over is called off; the engine's compaction goes ahead as it would.
+    // hand-over is called off…
     if (mine) return { skip: 'the conversation changed since the edit was made' }
+    // …and at the engine's threshold, where the project asks for it, the
+    // original's answer to a full context: roll the newest turns back and
+    // demand a compaction, while retries remain.
+    if ((policy.retryOnLimit ?? 0) > 0) {
+      const rolled = await rollBack($, state, held, rows, items ?? project(undefined, rows) ?? [], policy, size)
+      if (rolled !== null) return rolled
+    }
+    // Otherwise the engine's compaction goes ahead as it would.
     const done = await next(e)
     shown = undefined
     return done
@@ -342,6 +355,94 @@ export async function answer($: Engine, e: SessionCompactInput, next: (e: Sessio
   shown = undefined
   await update($, context, s => ({ ...s, pending: undefined, applied: s.applied + 1, ...(s.last !== undefined ? { last: { ...s.last, state: 'applied' as const, via: mine ? ('turn' as const) : ('window' as const) } } : {}) }))
   return { messages, tokensBefore: before, tokensAfter: tokens }
+}
+
+const LEDGER = /^\[context note\]\n\[SYSTEM NOTICE — CONTEXT LIMIT HIT/
+
+/**
+ * The window is full mid-turn and no edit of the reader's makes room. The
+ * original's harness, with retries to spend, does not end the run there: it
+ * rolls the newest turns back off the context until there is room to compact
+ * in, and demands a compaction, leaving a ledger of the commands whose output
+ * overflowed so that they are not simply run again. This is that, carried out
+ * where this host allows it — as the answer to the engine's own compaction —
+ * with the original's controller deciding how far back to go and writing the
+ * notice. Null where there is nothing to roll back or no retry left: the
+ * engine then summarizes, which is this host's end of the line where the
+ * original's is one final turn and the end of the session.
+ */
+async function rollBack($: Engine, state: HstackContext, held: readonly SessionMessage[], rows: Row[], items: Item[], policy: Policy, size: Size): Promise<SessionCompactResult | null> {
+  const doc = show(items, rows)
+  const { budget } = harness(state, policy, size, doc.protect, policy.retryOnLimit ?? 0)
+  if (!budget.enabled) return null
+  const local = countTokens(doc.messages)[0]
+  // What fills the window besides the conversation: the system prompt, the tools.
+  const outside = size.tokens !== undefined ? Math.max(0, size.tokens - local) : 0
+  // At its own threshold the engine is over the limit, whatever was last read.
+  const decision = budget.evaluate(doc.messages, Math.max(local + outside, budget.strictTarget + 1))
+  if (decision.action !== 'rollback') return null
+  const kept = [...doc.messages]
+  const [dropped] = budget.rollbackToMargin(kept, doc.protect, budget.rollbackMargin() + outside)
+  // A transcript the engine is to carry on from must end on something to
+  // answer: an assistant's closing words with nothing after them go too.
+  for (let last = kept.at(-1); kept.length > doc.protect && last !== undefined && last.role === 'assistant'; last = kept.at(-1)) {
+    dropped.unshift(kept.pop() ?? last)
+    budget.nTurnsRolledBack += 1
+  }
+  if (dropped.length === 0) return null
+  // The ledger: the commands whose turns were discarded, the last five of them.
+  const commands = [...(state.rolledBack ?? [])]
+  for (const m of dropped) {
+    for (const tc of m.tool_calls ?? []) {
+      let command = ''
+      try {
+        command = String((JSON.parse(String(tc?.function?.arguments)) as { command?: unknown }).command ?? '')
+      } catch {
+        /* arguments that do not parse are not worth failing on */
+      }
+      command = command.split(/\s+/).filter(Boolean).join(' ').slice(0, 70)
+      if (command !== '' && !commands.includes(command)) commands.push(command)
+    }
+  }
+  commands.splice(0, Math.max(0, commands.length - 5))
+  const notice = budget.rollbackMessage(dropped.length, budget.count(kept) + outside, commands)
+  // What stays: the items the kept messages showed, and what lives beside them.
+  const staying = new Set<number>()
+  kept.forEach((_, m) => {
+    staying.add(doc.of[m] ?? -1)
+    for (const c of doc.carried[m] ?? []) staying.add(c)
+  })
+  const lastProtected = Math.max(-1, ...doc.of.slice(0, doc.protect), ...doc.carried.slice(0, doc.protect).flat())
+  const messages: SessionMessage[] = []
+  let isPlaced = false
+  // The notice is pinned just after the task, as the original pins it after its
+  // protected prefix; an earlier one is replaced, not kept beside it.
+  const place = () => {
+    if (!isPlaced) messages.push({ role: 'user', text: `[context note]\n${notice}`, toolUses: [] })
+    isPlaced = true
+  }
+  doc.items.forEach((item, at) => {
+    if (at > lastProtected) place()
+    if (!staying.has(at)) return
+    const own = 'row' in item ? held[item.row] : undefined
+    const text = own !== undefined ? own.text : 'row' in item ? '' : item.text
+    if (LEDGER.test(text)) return
+    messages.push(own ?? { role: 'row' in item ? ('user' as const) : item.role, text, toolUses: [] })
+  })
+  place()
+  shown = undefined
+  const at = await $.clock.now()
+  const hadEdit = state.pending !== undefined
+  await update($, context, s => ({
+    ...s,
+    budget: budget.state(),
+    rolledBack: commands,
+    limit: { at, dropped: dropped.length, retry: budget.nRetryOnLimit, of: policy.retryOnLimit ?? 0 },
+    // An edit that was waiting, too small to make room by itself, went in with it.
+    pending: undefined,
+    ...(hadEdit ? { applied: s.applied + 1, ...(s.last !== undefined ? { last: { ...s.last, state: 'applied' as const, via: 'window' as const } } : {}) } : {}),
+  }))
+  return { messages, tokensBefore: local, tokensAfter: countTokens(kept)[0] }
 }
 
 /**

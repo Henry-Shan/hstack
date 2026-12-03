@@ -128,8 +128,22 @@ and a header inside a tool's output is held back with a backslash — the
 original's parser, shown such output, reads a turn of the assistant's.
 And the session does not end at the limit: the three sentences that say
 it does are fields in the port, filled here with what is true — the
-engine summarizes — and the roll-back and final-turn machinery is ported
-but never asked for.
+engine summarizes.
+
+**At the limit: the original's roll-back, where asked for; never its final
+turn.** The original's harness has two answers to a full context. With
+retries to spend it rolls the newest turns back until there is room to
+compact in, pins a ledger of the commands whose output overflowed, and
+demands a compaction. That can be done truthfully here, at the one place
+a transcript can be replaced mid-turn — as the answer to the engine's own
+compaction — so a project that sets `retryOnLimit` gets it, with the
+original's controller deciding how far back to go and writing the notice.
+It is off by default: it throws away work the model has just done, where
+the engine's summary keeps a trace of it. Without retries the original
+grants one final turn and ends the session, to be graded. Nothing ends
+here and nothing is graded, and a notice saying so would be a lie told to
+the model; that part is ported, held to the original's answers, and
+deliberately never used. With the retries spent, the engine summarizes.
 
 **The budget is where the engine would compact by itself.** The original
 counts down to the point its session ends. The point that is real in
@@ -140,7 +154,7 @@ while the engine compacted at a hundred thousand, and the readout said
 
 ## Verified, and how
 
-- 161 engine tests (one of them the viewer's page in a real browser), 73
+- 161 engine tests (one of them the viewer's page in a real browser), 75
   pane tests — 12 of them the port against the original — and 9 fixture
   tests in a real browser: all of hstack's own checks, run with
   `hstack check --all`
@@ -261,6 +275,24 @@ while the engine compacted at a hundred thousand, and the readout said
   urgent nudge after it, and the card: `1 refused … was not accepted: An
   edit must FIT the 2619-token limit.` With a 66k budget and no room at
   all, the refusal fell back to the shrink rule, as the original's does
+- an edit the gate lets grow the context, live, under the default `fit`
+  with room to spare: `hstack ctx note` with a one-line plan read `edit
+  applied but it GREW context ~78->89 tokens (it fits, so it was kept)`,
+  the size line `[context: ~60631/964952 tokens]` — the budget being the
+  engine's threshold on a million-token window — and the note was a turn of
+  the mirror, and of the conversation when the turn ended
+- the roll-back, live, in a project with `"retryOnLimit": 2` and a 130k
+  compaction window, Claude having been told to ignore the nudges: at the
+  fourth 6k-token output the engine reached its threshold mid-turn with no
+  edit waiting, and in place of its summary the transcript came back with
+  the newest call and its result gone and, after the task, `[SYSTEM NOTICE
+  — CONTEXT LIMIT HIT (retry 1/2)] Your context crossed the 97000-token
+  limit, so your 2 most recent turn(s) were ROLLED BACK and are gone … You
+  are now at ~88098/94952 tokens`; Claude ran the command again and got
+  `(retry 2/2) … (4 turn(s) lost so far)`; ran it a third time, and with no
+  retry left the engine wrote its own summary, twenty seconds of it. The
+  ledger named the command, `cat part2.txt`, and Claude quoted the notice
+  back when asked what it had been told
 - two collapses in one command, live: `hstack ctx collapse 9-10 <<'NOTE' …
   NOTE` and `hstack ctx collapse 1-2 <<'NOTE' … NOTE` on consecutive lines of
   one Bash call ran with no permission prompt — none was raised in any of
@@ -283,11 +315,12 @@ while the engine compacted at a hundred thousand, and the readout said
   was not measured, only that what it chooses is what it then reads
 - a session's first turn: until the engine has reported where it compacts,
   the budget is the model's whole window, and the first status line says so
-- an edit that the gate lets grow the context, in a live session (tested,
-  and held to the original's answers; the live sessions that grew theirs
-  were set up to be refused)
-- the original's roll-back and final turn: ported and held to its answers,
-  and never asked for, since Claude Code's session does not end at the limit
+- the original's final turn: ported and held to its answers, and never
+  used — see the decision above. It cannot be run here without telling a
+  model its session is ending when it is not
+- a roll-back with a model left to follow the notice: in the live run it
+  had been told to ignore it, so what was seen is the mechanism, not
+  whether a model condenses when told its turns are gone
 - the viewer's screens while a journey is still running: they arrive when it
   ends, since the film is handed over as an attachment
 - a save refused because the file changed underneath, or because it would

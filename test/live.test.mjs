@@ -160,4 +160,8 @@ test('a project may set the budget, where to remind, and the gate; what it says 
   assert.deepEqual(contextPolicy({ context: { budget: 120000.7, reminders: [0.9, 0.5], gate: 'shrink' } }), { budget: 120000, reminders: [0.5, 0.9], gate: 'shrink' });
   assert.deepEqual(contextPolicy({ context: { budget: 12, reminders: [0.5, 2], gate: 'loose' } }), {});
   assert.deepEqual(contextPolicy({ context: { budget: '200k', reminders: 'often' } }), {});
+  // The original's max_num_retry_on_limit: roll back and retry this many times before the engine summarizes.
+  assert.deepEqual(contextPolicy({ context: { retryOnLimit: 3 } }), { retryOnLimit: 3 });
+  assert.deepEqual(contextPolicy({ context: { retryOnLimit: -1 } }), {});
+  assert.deepEqual(contextPolicy({ context: { retryOnLimit: 2.5 } }), {});
 });

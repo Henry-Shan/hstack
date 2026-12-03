@@ -1106,7 +1106,10 @@ export const register: Register = on => {
   // itself when the window fills. Where Claude has edited its context, that
   // edit is the compaction.
   // If hstack's part in it fails, the engine's own compaction goes ahead.
-  on('session.compact', ($, e, next) => answer($, e, next)).catch(($, e, next) => next(e))
+  on('session.compact', async ($, e, next) => {
+    const { policy, size } = await sizing($)
+    return answer($, e, next, policy, size)
+  }).catch(($, e, next) => next(e))
 
   // After any tool call of Claude's own: was the mirror edited, and is the
   // context near a tier? What there is to say rides behind the tool's result.
@@ -1674,6 +1677,11 @@ export const register: Register = on => {
           {held.isOn && came !== undefined && (
             <Text color={last?.state === 'rejected' || last?.state === 'void' ? 'warning' : undefined} wrap="wrap">
               {came}
+            </Text>
+          )}
+          {held.isOn && held.limit !== undefined && (
+            <Text color="warning" wrap="wrap">
+              {`At ${new Date(held.limit.at).toTimeString().slice(0, 5)} the window filled with no edit of Claude's to make room: its ${count(held.limit.dropped, 'newest turn')} ${held.limit.dropped === 1 ? 'was' : 'were'} rolled back (retry ${held.limit.retry} of ${held.limit.of}) and it was told to condense.`}
             </Text>
           )}
           {held.isOn && task !== undefined && quiet(`${' '.repeat(wide)}   ${'task'.padEnd(11)} ${short(task.tokens).padStart(5)}  ${task.says}`)}

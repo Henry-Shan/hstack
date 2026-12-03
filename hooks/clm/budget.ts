@@ -127,17 +127,20 @@ export class BudgetController {
     return this.isFinalized
   }
 
-  /** The fired tiers, to be carried across a reload. */
-  state(): { nudged: number[]; isFinalized: boolean; tokRatio: number; nNudges: number } {
-    return { nudged: [...this.nudged], isFinalized: this.isFinalized, tokRatio: this.tokRatio, nNudges: this.nNudges }
+  /** What it remembers — the fired tiers, the retries spent — to be carried across a reload. */
+  state(): { nudged: number[]; isFinalized: boolean; tokRatio: number; nNudges: number; nRetryOnLimit: number; nTurnsRolledBack: number; consecRollbacks: number } {
+    return { nudged: [...this.nudged], isFinalized: this.isFinalized, tokRatio: this.tokRatio, nNudges: this.nNudges, nRetryOnLimit: this.nRetryOnLimit, nTurnsRolledBack: this.nTurnsRolledBack, consecRollbacks: this.consecRollbacks }
   }
 
-  restore(kept: { nudged?: readonly number[]; isFinalized?: boolean; tokRatio?: number; nNudges?: number } | null | undefined): void {
+  restore(kept: { nudged?: readonly number[]; isFinalized?: boolean; tokRatio?: number; nNudges?: number; nRetryOnLimit?: number; nTurnsRolledBack?: number; consecRollbacks?: number } | null | undefined): void {
     if (kept === null || kept === undefined) return
     this.nudged = new Set(kept.nudged ?? [])
     this.isFinalized = kept.isFinalized === true
     if (typeof kept.tokRatio === 'number' && kept.tokRatio >= 0.5 && kept.tokRatio <= 3.0) this.tokRatio = kept.tokRatio
     this.nNudges = kept.nNudges ?? 0
+    this.nRetryOnLimit = kept.nRetryOnLimit ?? 0
+    this.nTurnsRolledBack = kept.nTurnsRolledBack ?? 0
+    this.consecRollbacks = kept.consecRollbacks ?? 0
   }
 
   /**
