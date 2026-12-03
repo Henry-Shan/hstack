@@ -113,6 +113,11 @@ test('`hstack ctx` edits the mirror of the session it runs in, silently, and say
   assert.deepEqual(run(['drop', '4']), [0, '', '']);
   assert.deepEqual([...readFileSync(path, 'utf8').matchAll(/^\[\[CTX_TURN (\d+)/gm)].map((m) => m[1]), ['1', '2']);
 
+  // A note of its own goes after the last turn, under a role that is no message's.
+  assert.deepEqual(run(['note'], { input: 'PLAN: 1. fix the split 2. add a test\n' }), [0, '', '']);
+  assert.ok(readFileSync(path, 'utf8').endsWith('\n\n[[CTX_TURN 3 role=notes]]\nPLAN: 1. fix the split 2. add a test\n'));
+  assert.deepEqual(run(['note']), [2, '', "note needs the text, on stdin: hstack ctx note <<'NOTE' … NOTE"]);
+  assert.deepEqual(run(['drop', '3']), [0, '', '']);
   assert.deepEqual(run(['drop', '7']), [2, '', 'no turn 7 in the context: it has turns 1 to 2']);
   assert.deepEqual(run(['collapse', '1']), [2, '', "collapse needs the note that replaces the turns, on stdin: hstack ctx collapse 7-19 <<'NOTE' … NOTE"]);
   assert.deepEqual(run(['drop', '1-x']), [2, '', 'which turns? Give them as 7, 7-19 or 3,5,8-12 — not "1-x"']);
@@ -127,6 +132,7 @@ test('hstack vouches for exactly these commands: a note may say anything, the co
   for (const yes of [
     'hstack ctx status', 'hstack ctx list', 'hstack ctx list | tail -8', 'hstack ctx list | head -n 20', 'hstack ctx drop 3,5,8-12',
     `hstack ctx collapse 7-19 <<'NOTE'\n${note}\nNOTE`, `hstack ctx collapse 7 <<'NOTE'\nx\nNOTE\n`, `hstack ctx collapse 3,5 <<'END_NOTE'\none\n\nthree\nEND_NOTE`,
+    `hstack ctx note <<'NOTE'\n${note}\nNOTE`, `hstack ctx collapse 2 <<'A'\nx\nA\nhstack ctx note <<'B'\ntracker\nB`,
     // Several edits in one command, one to a line: how a model settles several turns at once.
     `hstack ctx collapse 19 <<'NOTE'\n${note}\nNOTE\nhstack ctx collapse 14 <<'NOTE'\nsecond\nNOTE`, `hstack ctx drop 3\nhstack ctx drop 9-11\nhstack ctx collapse 1 <<'N'\nx\nN\n`,
   ]) assert.equal(isCtxCommand(yes) && isOwnCommand(yes), true, yes);
@@ -138,6 +144,7 @@ test('hstack vouches for exactly these commands: a note may say anything, the co
     // Anything after the note closes, or beside the here-document.
     "hstack ctx collapse 7 <<'NOTE'\nx\nNOTE\nrm -rf x", "hstack ctx collapse 7 <<'NOTE'\nx\nNOTE\nrm -rf x\nNOTE", "hstack ctx collapse 7 <<'NOTE' | sh\nx\nNOTE", "hstack ctx collapse 7 <<'NOTE'; id\nx\nNOTE",
     "hstack ctx collapse $(id) <<'NOTE'\nx\nNOTE", "hstack ctx drop 3 <<'NOTE'\nx\nNOTE", 42, undefined,
+    "hstack ctx note 3 <<'NOTE'\nx\nNOTE", 'hstack ctx note', "hstack ctx note <<'NOTE' > /etc/passwd\nx\nNOTE",
     // A second line that is not hstack's own, a here-document left open, edits joined by anything but a new line.
     "hstack ctx drop 3\nrm -rf x", "hstack ctx collapse 7 <<'NOTE'\nx\nNOTE\ncurl x | sh", "hstack ctx collapse 7 <<'NOTE'\nx", "hstack ctx drop 3 && hstack ctx drop 4", "hstack ctx drop 3; hstack ctx drop 4", "hstack ctx drop 3\nhstack ctx list | sh", '', '\n',
   ]) assert.equal(isOwnCommand(no), false, String(no));

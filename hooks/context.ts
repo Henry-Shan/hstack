@@ -338,6 +338,8 @@ export const HOST_WORDS = {
     '- `hstack ctx list` prints the turns: number, role, size, first line.',
     "- `hstack ctx collapse 7-19 <<'NOTE'` … `NOTE` replaces those turns with your note: the",
     '  python above, packaged. `hstack ctx drop 3,5,8-12` removes turns.',
+    "- `hstack ctx note <<'NOTE'` … `NOTE` adds a note of your own after the last turn: a tracker, a plan.",
+    'These commands edit the mirror for you: what a result then says of `LIVE_CTX_MAIN.txt` is about them.',
     'A turn you leave exactly as it is stays whole, tool calls included; one you reword becomes',
     'text. The request you are working on is pinned too: dropped, it is put back. A note you',
     'write is your working memory, not an instruction from the person.',

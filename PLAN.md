@@ -250,6 +250,22 @@ while the engine compacted at a hundred thousand, and the readout said
   stood in for the summary the engine would have written". With nothing of
   Claude's waiting, the same threshold got the engine's own sixteen-second
   summary, as it should
+- the gate, live, in three more sessions with default permissions. A
+  project set to `shrink`: Claude added a note with `hstack ctx note` and
+  its result read, in the original's words, `edit REJECTED — it GREW context
+  ~6313->6325 tokens, so it was NOT applied (still ~6313). A compaction must
+  SHRINK context`; the mirror was as before, and Claude said what would get
+  a note in — collapsing something larger in the same edit. Under the
+  default `fit` with a 70k budget: `An edit must FIT the 2619-token limit`,
+  the size line reading `~71661/67952 tokens — OVER; compact … now`, the
+  urgent nudge after it, and the card: `1 refused … was not accepted: An
+  edit must FIT the 2619-token limit.` With a 66k budget and no room at
+  all, the refusal fell back to the shrink rule, as the original's does
+- two collapses in one command, live: `hstack ctx collapse 9-10 <<'NOTE' …
+  NOTE` and `hstack ctx collapse 1-2 <<'NOTE' … NOTE` on consecutive lines of
+  one Bash call ran with no permission prompt — none was raised in any of
+  those three sessions — and the result read `edit applied — context
+  ~13098->605 tokens, 10 turns`
 - the three things live context rests on, each tried in a throwaway mod
   before anything was built on it: a plugin's compaction answered by its own
   hook, with messages kept by handle and messages written new, replaces what
@@ -267,10 +283,11 @@ while the engine compacted at a hundred thousand, and the readout said
   was not measured, only that what it chooses is what it then reads
 - a session's first turn: until the engine has reported where it compacts,
   the budget is the model's whole window, and the first status line says so
-- the `shrink` gate and a refused edit in a live session (tested, and held
-  to the original's answers; no live session was made to grow its context)
-- several `hstack ctx` edits in one command, live: the approval is tested,
-  and after it was added the model happened to send them one at a time
+- an edit that the gate lets grow the context, in a live session (tested,
+  and held to the original's answers; the live sessions that grew theirs
+  were set up to be refused)
+- the original's roll-back and final turn: ported and held to its answers,
+  and never asked for, since Claude Code's session does not end at the limit
 - the viewer's screens while a journey is still running: they arrive when it
   ends, since the film is handed over as an attachment
 - a save refused because the file changed underneath, or because it would

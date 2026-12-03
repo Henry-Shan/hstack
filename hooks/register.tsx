@@ -1122,7 +1122,7 @@ export const register: Register = on => {
       // tool names it in a field of its own.
       const command =
         typeof call.command === 'string'
-          ? /(?:^|[\s;&|(])hstack\s+ctx\s+(?:collapse|drop)\b/.test(call.command) ? `${call.command} # ${path}` : call.command
+          ? /(?:^|[\s;&|(])hstack\s+ctx\s+(?:collapse|drop|note)\b/.test(call.command) ? `${call.command} # ${path}` : call.command
           : typeof call.file_path === 'string' ? `${e.tool} ${call.file_path}` : e.tool
       const { policy, size } = await sizing($)
       const said = await after($, { command, returnCode: ran.isError === true ? 1 : 0 }, policy, size)

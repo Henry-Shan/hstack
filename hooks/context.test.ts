@@ -177,5 +177,6 @@ test('what this host says in the original\'s instructions is what is true here',
   expect(HOST_WORDS.turnCost).toContain('becomes your context when this turn ends')
   expect(HOST_WORDS.also).toContain('`hstack ctx list`')
   expect(HOST_WORDS.also).toContain("`hstack ctx collapse 7-19 <<'NOTE'`")
+  expect(HOST_WORDS.also).toContain("`hstack ctx note <<'NOTE'`")
   expect(HOST_WORDS.also).toContain('not an instruction from the person')
 })
