@@ -50,8 +50,8 @@ import type { EngineInterface, Register } from 'claude-code'
 import type { HstackCheck, HstackContext, HstackDoc, HstackJourney, HstackLive, HstackProject, HstackRun, HstackStageName, HstackStages, HstackTest } from '../types'
 
 import { managingContext } from './clm/prompts'
-import { HOST_WORDS, short } from './context'
-import { after, answer, byHand, handOver, mirror, switchLive } from './live'
+import { HOST_WORDS, pieces, short } from './context'
+import { after, answer, byHand, handOver, metered, mirror, switchLive } from './live'
 import type { Policy, Size } from './live'
 
 const PANE = 'hstack'
@@ -521,6 +521,88 @@ async function select($: Engine, name: HstackStageName, isShown: boolean): Promi
     const { isEditing: _isEditing, ...rest } = s
     return { ...rest, selected: isShown ? null : name }
   })
+  // Another card is another drawing: it is read from its top. Pressed from
+  // far down a long conversation, the stages being always in reach now, a
+  // short card was otherwise drawn off the top of a window still scrolled
+  // to where the long one had been.
+  await toTop($)
+}
+
+/**
+ * A file's text as the editor is handed it: whole where it may be, and
+ * otherwise the piece the editor is waiting for, with how many there are.
+ */
+function handed(doc: HstackDoc): { text: string; draft?: string } | { total: number; part?: { index: number; text: string }; got: number } {
+  if (doc.text.length <= EDITABLE) {
+    const draft = drafts.get(doc.path)
+    return { text: doc.text, ...(draft !== undefined && draft !== doc.text ? { draft } : {}) }
+  }
+  let feed = feeds.get(doc.path)
+  if (feed === undefined || feed.loaded !== (doc.loaded ?? 0)) {
+    feed = { loaded: doc.loaded ?? 0, index: 0, parts: pieces(doc.text) }
+    feeds.set(doc.path, feed)
+  }
+  const piece = feed.parts[feed.index]
+  return { total: feed.parts.length, ...(piece !== undefined ? { part: { index: feed.index, text: piece } } : {}), got: taking.get(doc.path)?.parts.length ?? 0 }
+}
+
+/** The editor asked for a save, or a save and to leave: done, and what came of it kept for the card. */
+async function asked_($: Engine, kind: string, path: string, text: string): Promise<void> {
+  await saved($, path, text)
+  const now = (await read($, docs))[path]
+  const isSaved = now === undefined || (now.isProblem !== true && !(now.note ?? '').startsWith('edit not applied'))
+  if (now === undefined || now.isProblem !== true) dirty.delete(path)
+  // `:wq`. Left only if the save was one: a save refused — it would empty
+  // the file, the edit does not fit — keeps the editor and says why.
+  if (kind === 'savequit' && isSaved) {
+    dirty.delete(path)
+    await shut($)
+  }
+}
+
+/**
+ * Show the conversation itself in the card: its mirror, whole, in the editor.
+ *
+ * The card listed the conversation's turns, a line each, and kept its text
+ * behind a button and a limit — "5891 lines: too long to edit in a field
+ * here". The person it was built for wanted the text itself there, to be
+ * read and edited freely, and to go between it and the CLAUDE.md files
+ * instead of having everything in one column. The window is not taken for
+ * it, as it is for an edit asked for by name: docked, a click in the text
+ * gives it the keys, and the wheel scrolls it.
+ */
+async function converse($: Engine, seek?: string): Promise<void> {
+  const held = await read($, context)
+  if (!held.isOn || held.path === undefined) return
+  const file = { label: 'conversation', path: held.path }
+  if (!dirty.has(file.path)) await load($, file)
+  await update($, stages, s => {
+    const { seek: _seek, ...rest } = s
+    return { ...rest, selected: 'context' as const, file: file.path, isEditing: true, ...(seek !== undefined ? { seek } : {}) }
+  })
+  await toTop($)
+}
+
+/** Leave the conversation's text for another part of the card — unless something typed in it is not saved. */
+async function part($: Engine, view: 'turns' | 'layers'): Promise<void> {
+  const st = await read($, stages)
+  if (st.isEditing === true && st.file !== undefined && dirty.has(st.file)) {
+    const path = st.file
+    await update($, docs, all => (all[path] !== undefined ? { ...all, [path]: { ...all[path], note: 'not saved — :w saves it, :q! drops what you typed', isProblem: true } } : all))
+    return
+  }
+  if (st.isEditing === true) await shut($)
+  await update($, stages, s => ({ ...s, view }))
+  await toTop($)
+}
+
+/** Put the pane's window back at the start of what is drawn in it. */
+async function toTop($: Engine): Promise<void> {
+  try {
+    await $.ui.scroll({ in: PANE, to: 'start' })
+  } catch {
+    /* nothing to scroll */
+  }
 }
 
 /**
@@ -557,6 +639,20 @@ const loading = new Set<string>()
 let seat: string = 'dock'
 // Where the pane sat when an editor was opened, so that it can go back there.
 let editFrom: string | undefined
+// How many times the surface took the window, and the keys, from an editor
+// that had them: Escape, which never reaches the editor. The editor is told
+// the count, and takes a change in it as vi's Escape — normal mode.
+let escapes = 0
+// Files open in the editor with something typed and not saved, as the editor
+// says: the text under them is not replaced, and they are not closed unasked.
+const dirty = new Set<string>()
+// The mirror's text as the card last asked for it, by the count of its rewrites.
+let mirrorShown = -1
+// A text too long to hand the editor whole — a drawing module is given a
+// hundred thousand characters at most — goes to it in pieces, the next when
+// the editor says it has the last; and a save of one comes back the same way.
+const feeds = new Map<string, { loaded: number; index: number; parts: string[] }>()
+const taking = new Map<string, { total: number; parts: string[]; then: string }>()
 
 /**
  * Is this one of Claude's own instruction files?
@@ -622,6 +718,8 @@ async function edit($: Engine, file: { label: string; path: string }, seek?: str
     const { seek: _seek, ...rest } = s
     return { ...rest, selected: 'context' as const, file: file.path, isEditing: true, ...(seek !== undefined ? { seek } : {}) }
   })
+  // The editor is the whole card, and scrolls itself.
+  await toTop($)
   // The keys have to reach the editor, and by themselves they do not. Pressed
   // with the keyboard, the focus stays on a button that is no longer there;
   // pressed with the mouse — which is how the person this was built for
@@ -653,21 +751,63 @@ async function edit($: Engine, file: { label: string; path: string }, seek?: str
  * Save, and — where the file is the mirror of this conversation — take what
  * the person wrote as an edit to the context, as Claude's own edits are taken.
  */
+/**
+ * What an edit costs to take up, said before it does: the model's prompt
+ * cache holds a prefix, so everything from the first changed turn on is read
+ * again — and an edit far enough back loses the part before it too, since the
+ * cache is looked for only twenty positions back from a request's end. Both
+ * were measured; neither is a plugin's to change.
+ */
+async function reread_($: Engine, before: string, after: string, turns: NonNullable<HstackContext['turns']>, estimate: number): Promise<string> {
+  const first = firstTouched(before, after)
+  if (first === 0) return ''
+  const real = (await read($, usage))?.parts?.find(part => /^messages$/i.test(part.name))?.tokens
+  const scale = real !== undefined && estimate > 0 ? Math.max(1, Math.min(8, real / estimate)) : 1
+  const from = turns.filter(t => t.n >= first)
+  const tokens = Math.round(from.reduce((n, t) => n + t.tokens, 0) * scale)
+  const isFar = from.length > 20
+  return ` From turn ${first} on — about ${short(tokens)} tokens — is then read again, not from the cache${isFar ? `; and this many turns back, so is what comes before it${real !== undefined ? ` (${short(real)} in all)` : ''}` : ''}.`
+}
+
+/** The first turn of a mirror that an edit touches, by its number: the turn the first changed line is in. 0 where nothing changed. */
+export function firstTouched(before: string, after: string): number {
+  const a = before.replace(/\n+$/, '').split('\n')
+  const b = after.replace(/\n+$/, '').split('\n')
+  let i = 0
+  while (i < a.length && i < b.length && a[i] === b[i]) i += 1
+  // Nothing changed — or something was only added at the end, which touches
+  // no turn that has been read.
+  if (i >= a.length) return 0
+  for (let k = Math.min(i, a.length - 1); k >= 0; k -= 1) {
+    const header = /^\[\[CTX_TURN (\d+) /.exec(a[k] ?? '')
+    if (header !== null) return Number(header[1])
+  }
+  return 1
+}
+
 async function saved($: Engine, path: string, typed: string): Promise<void> {
+  const was = (await read($, docs))[path]?.text ?? ''
+  const listed = (await read($, context)).turns ?? []
+  const estimate = (await read($, context)).tokens ?? 0
   await save($, path, typed)
   const held = await read($, context)
   if (!held.isOn || held.path !== path) return
   const { policy, size } = await sizing($)
   const came = await byHand($, policy, size)
   // What became of it, where a save's own note stands; the file is read
-  // again, since an applied edit is rewritten in the mirror's own form.
-  await reread($, path)
+  // again, since an applied edit is rewritten in the mirror's own form —
+  // under the editor too, which keeps its place in the new text.
+  const open = (await read($, docs))[path]
+  if (open !== undefined && open.isProblem !== true) {
+    await load($, { label: open.label, path })
+    mirrorShown = (await read($, context)).rev ?? 0
+  }
   // Said to the person, not to Claude: the same facts, and when it takes hold for them.
   const said =
     came === null
       ? null
       : came.state === 'accepted'
-        ? `edit applied: ~${short(came.before)} → ~${short(came.after)} tokens. It becomes the conversation when the next turn ends.`
+        ? `edit applied: ~${short(came.before)} → ~${short(came.after)} tokens. It becomes the conversation when the next turn ends.${await reread_($, was, typed, listed, estimate)}`
         : came.state === 'rejected'
           ? `edit not applied: it would grow the conversation ~${short(came.before)} → ~${short(came.after)} tokens${came.why !== undefined ? ` (${came.why})` : ''}. The file was put back as it was.`
           : 'saved; nothing of the conversation changed'
@@ -808,6 +948,8 @@ async function shut($: Engine): Promise<void> {
     const { isEditing: _isEditing, file: _file, seek: _seek, ...rest } = s
     return rest
   })
+  feeds.clear()
+  taking.clear()
   // The window was taken for the editing: it is given back with it.
   const from = editFrom
   editFrom = undefined
@@ -834,7 +976,8 @@ async function reread($: Engine, path: string): Promise<void> {
 /** Bring one layer to the top of the pane's window. */
 async function jump($: Engine, key: string): Promise<void> {
   try {
-    await $.ui.scroll({ in: PANE, to: { key }, block: 'start' })
+    // To the middle of the window, not its top: the top is where the stages now stay.
+    await $.ui.scroll({ in: PANE, to: { key }, block: 'center' })
   } catch {
     /* nothing to scroll: it is on screen already */
   }
@@ -1156,6 +1299,15 @@ export const register: Register = on => {
     }
     const stepped = yield* next(e)
     if (await read($, isOn)) void meter($)
+    // What the response read from the prompt cache and what it read anew:
+    // the cost of an edit is a fact the API reports, and the card shows it.
+    if (e.agentId === undefined && (await isLive($))) {
+      try {
+        await metered($, stepped.usage)
+      } catch {
+        /* a figure for the card, never the request's business */
+      }
+    }
     return stepped
   })
 
@@ -1325,16 +1477,59 @@ export const register: Register = on => {
 
   // The editor has no engine to call: it posts what it wants done.
   on('ui.message', async ($, e, next) => {
-    const asked = e.data as { kind?: string; path?: string; text?: string; isDirty?: boolean } | null
+    const asked = e.data as { kind?: string; path?: string; text?: string; isDirty?: boolean; isDiscarded?: boolean; loaded?: number; index?: number; total?: number; then?: string } | null
     if (e.requestId !== PANE || asked === null || typeof asked !== 'object' || typeof asked.path !== 'string' || typeof asked.text !== 'string') return next(e)
-    if (asked.kind === 'save') await saved($, asked.path, asked.text)
+    if (asked.kind === 'dirty') {
+      dirty.add(asked.path)
+      return next(e)
+    }
+    // A long text, on its way to the editor: it has a piece, and is handed the next.
+    if (asked.kind === 'got' || asked.kind === 'need') {
+      const feed = feeds.get(asked.path)
+      if (feed !== undefined) {
+        if (asked.kind === 'need') feed.index = 0
+        else if (asked.loaded === feed.loaded && typeof asked.index === 'number' && asked.index >= feed.index) feed.index = asked.index + 1
+        await edited($)
+      }
+      return next(e)
+    }
+    // A long text, on its way back: a piece of a save, kept until they are all here.
+    if (asked.kind === 'part') {
+      const index = typeof asked.index === 'number' ? asked.index : -1
+      let held = taking.get(asked.path)
+      if (index === 0) held = { total: Math.max(1, asked.total ?? 1), parts: [], then: asked.then === 'savequit' ? 'savequit' : 'save' }
+      if (held === undefined || index !== held.parts.length) return next(e)
+      held.parts.push(asked.text)
+      if (held.parts.length < held.total) taking.set(asked.path, held)
+      else {
+        taking.delete(asked.path)
+        await asked_($, held.then, asked.path, held.parts.join(''))
+      }
+      await edited($)
+      return next(e)
+    }
+    if (asked.kind === 'save' || asked.kind === 'savequit') await asked_($, asked.kind, asked.path, asked.text)
     else if (asked.kind === 'done') {
-      // What was typed and not saved is kept for the next time it is opened.
-      if (asked.isDirty === true) drafts.set(asked.path, asked.text)
+      dirty.delete(asked.path)
+      // What was typed and not saved is kept for the next time it is opened —
+      // unless it was thrown away by name, with `:q!`.
+      if (asked.isDiscarded === true) drafts.delete(asked.path)
+      else if (asked.isDirty === true) drafts.set(asked.path, asked.text)
       await shut($)
     }
     return next(e)
   })
+
+  // The wheel, over a card that is an editor: the editor has its own window
+  // on a text far longer than the card, and moves it itself. The pane's own
+  // window has nowhere to go there.
+  on('ui.scroll', { requestId: PANE }, async ($, e, next) => {
+    if (e.origin.kind !== 'person') return next(e)
+    const st = await read($, stages)
+    if (st.isEditing !== true || st.selected !== 'context') return next(e)
+    await update($, stages, s => ({ ...s, wheel: (s.wheel ?? 0) + e.by }))
+    return {}
+  }).catch(($, e, next) => next(e))
 
   // The person closed the pane: do not put it back on the next run. /hstack does.
   on('ui.close', async ($, e, next) => {
@@ -1396,6 +1591,7 @@ export const register: Register = on => {
     const onDisk = facts?.instructions ?? []
     // What is on disk for this directory, then anything heard loading that is
     // not already among it — a nested file, reached only as work got there.
+    if (st.isEditing === true && seat === 'full' && e.props.placement !== 'full') escapes += 1
     seat = e.props.placement
     // The layers: what is on disk for this directory, outermost first, then
     // any CLAUDE.md heard loading or reported in the window that is not among
@@ -1428,7 +1624,11 @@ export const register: Register = on => {
     // card to be open to be seen.
     const watched = await read($, context)
     const stamp = watched.last !== undefined && (watched.last.state === 'accepted' || watched.last.state === 'applied') ? ` ✎ ${watched.last.by === 'you' ? 'you' : 'Claude'} ${new Date(watched.last.at).toTimeString().slice(0, 5)}, ~${short(watched.last.before)} → ~${short(watched.last.after)}` : ''
-    const contextLine = `${files.length > 0 ? count(files.length, 'CLAUDE.md layer') : 'no CLAUDE.md here'}${watched.isOn ? ` · conversation ~${short(watched.tokens ?? 0)}${stamp}` : ''}`
+    // The conversation's size is the engine's own count of its messages,
+    // where it has given one. The mirror's is an estimate from the text — the
+    // research code's — and reads low: "~113k" stood beside a window of 398k.
+    const counted_ = (await read($, usage))?.parts?.find(part => /^messages$/i.test(part.name))?.tokens
+    const contextLine = `${files.length > 0 ? count(files.length, 'CLAUDE.md layer') : 'no CLAUDE.md here'}${watched.isOn ? ` · conversation ${counted_ !== undefined ? short(counted_) : `~${short(watched.tokens ?? 0)}`}${stamp}` : ''}`
 
     // ── checks
     // Grey, but not blank: a stage that is no longer about the code as it
@@ -1751,6 +1951,23 @@ export const register: Register = on => {
       const earlier = (held.count ?? turns.length) - tail.length
       const wide = String(tail[0]?.n ?? 1).length
       const room = Math.max(20, (isWide ? across - RAIL - 3 : across) - 6)
+      // A turn's size is its share of what the engine counts for the
+      // conversation, where the engine has said: the estimate alone made a
+      // list that added up to a third of the window it was a list of.
+      const real = used?.parts?.find(part => /^messages$/i.test(part.name))?.tokens
+      const scale = real !== undefined && (held.tokens ?? 0) > 0 ? Math.max(1, Math.min(8, real / (held.tokens ?? 1))) : 1
+      const sized = (n: number) => short(Math.round(n * scale))
+      // Only the turns near what is on screen are drawn, with room kept for
+      // the rest: a conversation of thousands of turns is then no more to
+      // draw than one of fifty, and none of it is cut off — "… 73 earlier
+      // turns: in the editor" was the cap this replaces.
+      const lead = (isWide ? 3 : above) + 4 + (came !== undefined ? 2 : 0) + (held.limit !== undefined ? 2 : 0)
+      const from = Math.max(0, Math.min(tail.length, e.props.scroll.offset - lead - 40))
+      const upTo = Math.max(from, Math.min(tail.length, e.props.scroll.offset - lead + e.props.scroll.bodyRows + 40))
+      const drawnTurns = tail.slice(from, upTo)
+      // What the last response read from the cache, and what it read anew.
+      const cached = held.cache !== undefined ? `cache: ${short(held.cache.read)} read, ${short(held.cache.written)} read anew at the last request` : undefined
+      const cost = last?.cost !== undefined ? ` The request after it read ${short(last.cost.read)} from the cache and ${short(last.cost.written)} anew.` : ''
       // What the original's environment has counted: edits applied (the ones
       // that moved more than a line's worth), ones that grew the context, ones
       // refused, and the nudges given.
@@ -1776,10 +1993,11 @@ export const register: Register = on => {
             )}
           </Box>
           {!held.isOn && quiet('Off. /hstack context switches it back on: Claude may then edit the conversation it reads, and so may you.')}
-          {held.isOn && quiet(`${count(held.count ?? turns.length, 'turn')}, ~${short(held.tokens ?? 0)} tokens${counted !== '' ? `, ${counted}` : ''}${tail.length > 0 ? ' · press a turn to edit' : ''}`)}
+          {held.isOn && quiet(`${count(held.count ?? turns.length, 'turn')}, ${real !== undefined ? short(real) : `~${short(held.tokens ?? 0)}`} tokens${counted !== '' ? `, ${counted}` : ''}${tail.length > 0 ? ' · press a turn to edit' : ''}`)}
+          {held.isOn && cached !== undefined && quiet(cached)}
           {held.isOn && came !== undefined && (
             <Text color={last?.state === 'rejected' || last?.state === 'void' ? 'warning' : undefined} wrap="wrap">
-              {came}
+              {`${came}${cost}`}
             </Text>
           )}
           {held.isOn && held.limit !== undefined && (
@@ -1789,9 +2007,10 @@ export const register: Register = on => {
                 : `At ${new Date(held.limit.at).toTimeString().slice(0, 5)} the window filled with no edit of Claude's to make room: its ${count(held.limit.dropped, 'newest turn')} ${held.limit.dropped === 1 ? 'was' : 'were'} rolled back (retry ${held.limit.retry} of ${held.limit.of}) and it was told to condense.`}
             </Text>
           )}
-          {held.isOn && task !== undefined && quiet(`${' '.repeat(wide)}   ${'task'.padEnd(11)} ${short(task.tokens).padStart(5)}  ${plain(task.says)}`)}
+          {held.isOn && task !== undefined && quiet(`${' '.repeat(wide)}   ${'task'.padEnd(11)} ${sized(task.tokens).padStart(5)}  ${plain(task.says)}`)}
+          {held.isOn && from > 0 && <Box height={from} />}
           {held.isOn &&
-            tail.map(t => (
+            drawnTurns.map(t => (
               // A turn is a way in: pressed, the editor opens on the mirror
               // with that turn at the top of the window.
               <Button key={`turn-${t.n}`} plain dimColor={t.isNote !== true} onPress={() => edit($, { label: 'live context', path: held.path ?? '' }, `[[CTX_TURN ${t.n} `)}>
@@ -1799,9 +2018,10 @@ export const register: Register = on => {
                     tool's output is full of them — an escape code at the
                     start of a line was enough for the surface to refuse the
                     whole pane. */}
-                {`${String(t.n).padStart(wide)} ${t.isNote === true ? '✎' : ' '} ${t.role.slice(0, 11).padEnd(11)} ${short(t.tokens).padStart(5)}  ${plain(t.says)}`.slice(0, room)}
+                {`${String(t.n).padStart(wide)} ${t.isNote === true ? '✎' : ' '} ${t.role.slice(0, 11).padEnd(11)} ${sized(t.tokens).padStart(5)}  ${plain(t.says)}`.slice(0, room)}
               </Button>
             ))}
+          {held.isOn && upTo < tail.length && <Box height={tail.length - upTo} />}
           {held.isOn && earlier > 0 && quiet(`… ${count(earlier, 'earlier turn')}: in the editor`)}
         </Box>
       )
@@ -1824,9 +2044,10 @@ export const register: Register = on => {
     const starts: number[] = []
     // The conversation is drawn above the layers, a row a turn: without it
     // the note said "100% viewed" a screen before the first layer.
-    const turnRows = held.isOn ? 3 + (held.turns ?? []).length + (held.last !== undefined ? 2 : 0) + (held.limit !== undefined ? 2 : 0) : 0
+    const shownPart = held.isOn ? (st.view ?? 'turns') : 'layers'
+    const turnRows = held.isOn && shownPart === 'turns' ? 5 + (held.turns ?? []).length + (held.last !== undefined ? 2 : 0) + (held.limit !== undefined ? 2 : 0) : held.isOn ? 1 : 0
     let drawn = above + turnRows
-    for (const f of files) {
+    for (const f of shownPart === 'layers' ? files : []) {
       starts.push(drawn)
       drawn += 2 + rowsOf(textOf(f).slice(0, SHOWN)) + (all[f.path]?.note !== undefined ? 1 : 0)
     }
@@ -1839,13 +2060,46 @@ export const register: Register = on => {
     const inView = Math.max(0, starts.reduce((last, row, i) => (row <= offset + 2 ? i : last), files.length > 0 && offset === 0 ? files.length - 1 : 0))
 
     const editorRows = Math.max(8, (isWide ? cardRows : e.props.scroll.bodyRows) - (isWide ? 8 : above + 7))
+    // ── the card's parts: the conversation, its turns, the CLAUDE.md files
+    // Everything was in one column: the turns, then every layer. With a
+    // conversation of hundreds of turns the layers were a long way down, and
+    // the conversation's own text was nowhere. Now each is a part, and the
+    // card shows one.
+    const isMirror = editing !== undefined && held.isOn && editing.path === held.path
+    const view: 'conversation' | 'turns' | 'layers' = isMirror ? 'conversation' : !held.isOn ? 'layers' : (st.view ?? 'turns')
+    const parts = (now: 'conversation' | 'turns' | 'layers') => (
+      <Box key="parts" flexDirection="row" columnGap={3}>
+        <Button key="part-conversation" plain dimColor={now !== 'conversation'} onPress={() => converse($)}>
+          {now === 'conversation' ? <Text bold>conversation</Text> : 'conversation'}
+        </Button>
+        <Button key="part-turns" plain dimColor={now !== 'turns'} onPress={() => part($, 'turns')}>
+          {now === 'turns' ? <Text bold>turns</Text> : 'turns'}
+        </Button>
+        <Button key="part-layers" plain dimColor={now !== 'layers'} onPress={() => part($, 'layers')}>
+          {now === 'layers' ? <Text bold>CLAUDE.md</Text> : 'CLAUDE.md'}
+        </Button>
+      </Box>
+    )
+    // The mirror is written anew before each request: a text being read, with
+    // nothing typed in it, is read again when it has moved on.
+    if (isMirror && editing !== undefined && !dirty.has(editing.path) && (held.rev ?? 0) !== mirrorShown) {
+      mirrorShown = held.rev ?? 0
+      void load($, { label: 'conversation', path: editing.path })
+    }
+
     const contextBody = () =>
       editing !== undefined ? (
         <Box flexDirection="column">
-          <Text bold wrap="truncate-end">
-            {editing.label}
-          </Text>
-          {editing.isTooLong === true ? (
+          {/* The conversation's text is a part of the card, with the ways to
+              the others over it; a layer being edited is under its name. */}
+          {isMirror ? (
+            parts('conversation')
+          ) : (
+            <Text bold wrap="truncate-end">
+              {editing.label}
+            </Text>
+          )}
+          {editing.isTooLong === true && !hasEditor ? (
             quiet(`${count(editing.text.split('\n').length, 'line')}: too long to edit in a field here`)
           ) : (
             hasEditor && 'Client' in table ? (
@@ -1858,13 +2112,14 @@ export const register: Register = on => {
                 autoFocus
                 props={{
                   path: editing.path,
-                  text: editing.text,
                   loaded: editing.loaded ?? 0,
                   saved: editing.saved ?? 0,
                   columns: cardCols,
                   rows: editorRows,
                   ...(st.seek !== undefined ? { seek: st.seek } : {}),
-                  ...(drafts.has(editing.path) && drafts.get(editing.path) !== editing.text ? { draft: drafts.get(editing.path) } : {}),
+                  left: escapes,
+                  wheel: st.wheel ?? 0,
+                  ...handed(editing),
                 }}
               />
             ) : (
@@ -1889,22 +2144,26 @@ export const register: Register = on => {
           {/* The field says for itself what Enter and a new line are. What it
               cannot say is how to leave it: a letter typed here is typed, and
               Escape gives the keys back to the prompt, so Tab is the way out. */}
-          {editing.isTooLong !== true && !hasEditor && quiet('tab leaves the field, for the buttons below')}
+          {!hasEditor && editing.isTooLong !== true && quiet('tab leaves the field, for the buttons below')}
           {/* Docked, the surface gives an editor the keys on a click and on nothing else. */}
-          {editing.isTooLong !== true && hasEditor && !isWide && quiet('click in the text to type')}
+          {hasEditor && !isWide && quiet('click in the text for the keys')}
+          {hasEditor && quiet('vi keys: i a o insert, jk back · dd yy p u · V lines · ]] [[ turn to turn · /find · :w :q :wq')}
           {/* No letter keys here: with the editor open, a letter is a letter. */}
           <Box flexDirection="row" gap={2}>
-            {(editing.isTooLong === true || !hasEditor) && <Button key="files" label="done" plain dimColor onPress={() => shut($)} />}
+            {!hasEditor && <Button key="files" label="done" plain dimColor onPress={() => shut($)} />}
             {editing.before !== undefined && <Button key="undo" label="undo the save" plain dimColor onPress={() => undo($, editing.path)} />}
             <Button key="open-file" label="open in your own editor ↗" plain dimColor onPress={() => openFile($, editing.path)} />
           </Box>
         </Box>
       ) : (
         <Box flexDirection="column">
-          {/* The layers by name: a press brings one to the top of the window.
-              First in the card: with the conversation listed whole, the
-              layers are a long way down. */}
-          {(files.length > 1 || (held.isOn && files.length > 0)) && (
+          {held.isOn && parts(view)}
+          {/* The conversation, turn by turn: of all that Claude reads it is
+              the part that moves while one watches. */}
+          {held.isOn && view === 'turns' && liveBody()}
+          {view === 'layers' && files.length === 0 && quiet('no CLAUDE.md here')}
+          {/* The layers by name: a press brings one into the window. */}
+          {view === 'layers' && files.length > 1 && (
             <Box key="layers" flexDirection="row" flexWrap="wrap" columnGap={3}>
               {files.map((f, i) => (
                 <Button key={`file-${i}`} plain dimColor onPress={() => jump($, `layer-${i}`)}>
@@ -1913,11 +2172,7 @@ export const register: Register = on => {
               ))}
             </Box>
           )}
-          {/* The conversation first, where it is Claude's to edit: of all the
-              layers it is the one that moves while one watches. */}
-          {held.isOn && liveBody()}
-          {files.length === 0 && quiet('no CLAUDE.md here')}
-          {files.map((f, i) => {
+          {(view === 'layers' ? files : []).map((f, i) => {
             const held = all[f.path]
             const text = textOf(f)
             const size = sizeOf(f.path)
@@ -1955,7 +2210,7 @@ export const register: Register = on => {
           })}
           {/* What else is in Claude's context besides these files: the parts
               of the window, as /context names them. */}
-          {used !== null && used.parts !== undefined && used.parts.length > 0 && (
+          {view === 'layers' && used !== null && used.parts !== undefined && used.parts.length > 0 && (
             <Box marginTop={1}>
               <Text dimColor wrap="wrap">
                 in the window: {used.parts.map(part => `${part.name.toLowerCase()} ${tokens(part.tokens)}`).join(', ')}
@@ -2121,7 +2376,7 @@ export const register: Register = on => {
             <Text bold>{NAMES[stage]}</Text>
           </Box>
           <Box flexGrow={1}>{quiet(ABOUT[stage])}</Box>
-          {stage === 'context' && editing === undefined && files.length > 0 && offset === 0 && (
+          {stage === 'context' && editing === undefined && files.length > 0 && offset === 0 && shownPart === 'layers' && (
             <Box flexShrink={0}>
               <Text dimColor>{progress}</Text>
             </Box>
@@ -2133,15 +2388,20 @@ export const register: Register = on => {
       </Box>
     )
 
+    // ── what stays put while the card scrolls
+    // The pane scrolls as one thing, so the stages went out of sight with the
+    // first screen of a long card — and with them the way to another card.
+    // The person it was built for wanted the card alone to move. Once the
+    // pane is scrolled, the stages are drawn again where the window now
+    // starts, over a blank ground, and their place in the flow is kept empty.
+    const isPinned = offset > 0 && shown !== null && editing === undefined
+    const note = shown === 'context' && editing === undefined && files.length > 0 && offset > 0 && shownPart === 'layers'
+
     // ── the whole window: laid out for the window
     if (isWide) {
+      const isRailPinned = isPinned && offset > 2
       return (
         <Box flexDirection="column">
-        {shown === 'context' && editing === undefined && files.length > 0 && offset > 0 && (
-          <Box position="absolute" top={offset} right={0}>
-            <Text inverse>{` ${progress} `}</Text>
-          </Box>
-        )}
           <Box flexDirection="row" gap={3}>
             <Box flexGrow={1}>{contextBar}</Box>
             {overall !== '' && <Box flexShrink={0}>{verdictText}</Box>}
@@ -2149,22 +2409,29 @@ export const register: Register = on => {
           {quiet('─'.repeat(Math.max(8, Math.min(across, 400))))}
           <Box flexDirection="row" gap={3}>
             <Box flexDirection="column" width={RAIL} flexShrink={0}>
-              {rows}
+              {!isRailPinned && rows}
             </Box>
             {shown !== null && cardOf(shown)}
           </Box>
+          {/* The rail, where the window now starts: the left stays as the right scrolls. */}
+          {isRailPinned && (
+            <Box key="pinned" position="absolute" top={offset} left={0} width={RAIL} flexDirection="column">
+              {rows}
+            </Box>
+          )}
+          {/* Last, so that it is over whatever row it lies on. */}
+          {note && (
+            <Box position="absolute" top={offset} right={0}>
+              <Text inverse>{` ${progress} `}</Text>
+            </Box>
+          )}
         </Box>
       )
     }
 
     // ── docked, or the window too narrow to divide: one column
-    return (
-      <Box flexDirection="column">
-        {shown === 'context' && editing === undefined && files.length > 0 && offset > 0 && (
-          <Box position="absolute" top={offset} right={0}>
-            <Text inverse>{` ${progress} `}</Text>
-          </Box>
-        )}
+    const head = (
+      <Box flexDirection="column" width={across}>
         {/* A docked terminal pane has no title bar of its own to say this in;
             the whole window does, and says how to leave it too. */}
         {isTerminal && (
@@ -2177,7 +2444,31 @@ export const register: Register = on => {
         {contextBar}
         {isTerminal && quiet('─'.repeat(Math.max(8, Math.min(across, 240))))}
         {rows}
+      </Box>
+    )
+    const headRows = (isTerminal ? 2 : overall !== '' ? 1 : 0) + (used !== null ? 1 : 0) + 3 + (hasBrowser ? 1 : 0)
+    return (
+      <Box flexDirection="column">
+        {isPinned ? <Box height={headRows} /> : head}
         {shown !== null && cardOf(shown)}
+        {isPinned && (
+          <Box key="pinned" position="absolute" top={offset} left={0} width={across} flexDirection="column">
+            {/* A ground of blanks first: what the card has scrolled under
+                the stages is not to show through between their words. */}
+            <Box position="absolute" top={0} left={0} flexDirection="column">
+              {Array.from({ length: headRows }, () => (
+                <Text>{' '.repeat(Math.max(1, across))}</Text>
+              ))}
+            </Box>
+            {head}
+          </Box>
+        )}
+        {/* Last, so that it is over whatever row it lies on. */}
+        {note && (
+          <Box position="absolute" top={offset + (isPinned ? headRows : 0)} right={0}>
+            <Text inverse>{` ${progress} `}</Text>
+          </Box>
+        )}
 
         {/* The whole window, for when the dock's width is not enough: the
             engine stops the line between conversation and pane at 45%. */}

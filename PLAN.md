@@ -180,7 +180,7 @@ while the engine compacted at a hundred thousand, and the readout said
 
 ## Verified, and how
 
-- 161 engine tests (one of them the viewer's page in a real browser), 84
+- 161 engine tests (one of them the viewer's page in a real browser), 94
   pane tests — 12 of them the port against the original — and 9 fixture
   tests in a real browser: all of hstack's own checks, run with
   `hstack check --all`
@@ -346,6 +346,24 @@ while the engine compacted at a hundred thousand, and the readout said
   was given that edit — 130k to 65k, no summary written — and Claude went
   on to run the three remaining commands and answer. What it was told
   after each was `[context: ~65251/94952 tokens]`, with no nudge
+- a conversation of 458 KB and 5,711 lines in the card's editor, live: the
+  text was on screen 0.7 s after `conversation` was pressed, in eight
+  pieces; the wheel moved it in the docked pane; a click gave it the keys;
+  `G`, `gg`, `/g17 line 5:`, `dd`, `u`, `dd` each showed in 0.05 s; `:w`
+  answered in 0.6 s with "edit applied … From turn 36 on — about 43k tokens
+  — is then read again", and the line was gone from the file
+- a conversation of 131 turns, live: all of it listed; the wheel took the
+  list from turn 131 down past turn 68 with the three stages still at the
+  top of the pane and nothing showing through them; a stage pressed from
+  there showed its card from the top
+- the editor's vi keys, live: `jj` moved and typed nothing; `dd` took a
+  line and `u` gave it back; `cc`, a note, `jk`; `/step-50` found it; `V j`
+  picked two lines; `:wq` saved and left, and the card read "You edited it
+  at 12:23 … It becomes the conversation when the next turn ends". The
+  first run dropped every command of more than one letter, because keys
+  typed together arrive as one event; they are now taken one at a time
+- an edit's cost as the card shows it, live: after that edit, some forty
+  turns back, "The request after it read 28k from the cache and 40k anew"
 - the prompt cache across an edit, measured from the usage each response
   reports, with the system prompt held still: an edit two turns from the
   end, 72,690 tokens read from cache and 3,498 written at the next
@@ -407,6 +425,11 @@ while the engine compacted at a hundred thousand, and the readout said
   seen to, in one or two runs with one model; when the question could be
   answered from what was already read, it answered instead
 - the announcement of an edit on surfaces other than the terminal
+- vi's Escape: it never reaches a pane's editor. `jk` stands in; where the
+  surface takes the window on Escape the editor is meant to be in normal
+  mode when the keys come back, and that was neither tested nor tried live
+- the whole-window layout's rail staying put while the card scrolls: tested,
+  not tried live (the docked layout was)
 - what becomes of the model's thinking blocks that follow an edit: the API
   ties them to the conversation they were written in, and an edited
   history can make later ones unreadable. No request failed after any

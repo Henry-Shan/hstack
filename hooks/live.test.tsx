@@ -25,6 +25,9 @@ function host(on: On, project: object = {}) {
   const compactions: { trigger: string; messages: number }[] = []
   // A fifth of a 200k window to begin with: under the first tier the original nudges at.
   const usage = { tokens: 40_000, window: 200_000 }
+  // What a response reports of the prompt cache, where a test gives it one,
+  // and what the engine counts for the conversation's messages.
+  const reported: { usage: { cache_read_input_tokens: number; cache_creation_input_tokens: number; input_tokens: number; output_tokens: number; model: string } | null; messages?: number } = { usage: null }
   on('command.register', () => ({ value: { command: 'hstack' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.close', () => ({ value: undefined }))
@@ -41,7 +44,7 @@ function host(on: On, project: object = {}) {
   // Asked for its breakdown, the engine also says where it compacts by itself, when it does.
   const auto: { threshold?: number } = {}
   on('session.usage', (_, e) => ({
-    value: { startedAt: 0, context: { ...usage, percent: Math.round((100 * usage.tokens) / usage.window), ...(e.breakdown !== undefined ? { breakdown: { categories: [], memoryFiles: [], isAutoCompactEnabled: auto.threshold !== undefined, ...(auto.threshold !== undefined ? { autoCompactThreshold: auto.threshold } : {}) } } : {}) }, rateLimits: [] } as never,
+    value: { startedAt: 0, context: { ...usage, percent: Math.round((100 * usage.tokens) / usage.window), ...(e.breakdown !== undefined ? { breakdown: { categories: reported.messages !== undefined ? [{ name: 'Messages', tokens: reported.messages, kind: 'used' }] : [], memoryFiles: [], isAutoCompactEnabled: auto.threshold !== undefined, ...(auto.threshold !== undefined ? { autoCompactThreshold: auto.threshold } : {}) } } : {}) }, rateLimits: [] } as never,
   }))
   // Read by id, the transcript is what stands since the last compaction, each message with its handle.
   on('session.messages', () => ({ value: transcript.map(m => ({ ...m })) as never }))
@@ -77,7 +80,7 @@ function host(on: On, project: object = {}) {
   on('tool.call', () => ({ result: {}, text: 'ok' }))
   // A model request: core sends it, and here answers nothing.
   on('turn.step', async function* (_, e) {
-    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn' as const, usage: null }
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn' as const, usage: reported.usage as never }
   })
   // Core's own word on a call, as a session in its default mode gives it: a
   // file outside the project is asked about, and so is a command that removes.
@@ -87,7 +90,7 @@ function host(on: On, project: object = {}) {
     return isOutside || /\brm\b/.test(input.command ?? '') ? { decision: 'ask' as const, reason: 'outside the project' } : { decision: 'allow' as const }
   })
   const clock = mock.clock(on)
-  return { transcript, disk, written, ran, compactions, usage, auto, toasts, settle: () => clock.settle(), mirror: () => disk.get(MIRROR) ?? '', status: () => disk.get(MIRROR.replace('LIVE_CTX_MAIN.txt', 'STATUS.txt')) ?? '' }
+  return { transcript, disk, written, ran, compactions, usage, auto, toasts, reported, settle: () => clock.settle(), mirror: () => disk.get(MIRROR) ?? '', status: () => disk.get(MIRROR.replace('LIVE_CTX_MAIN.txt', 'STATUS.txt')) ?? '' }
 }
 
 const COMMAND = { command: 'hstack', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 } } as const
@@ -732,5 +735,214 @@ test('the card lists the whole conversation, newest first, and a turn pressed op
   expect(props?.path).toBe(MIRROR)
   expect(props?.seek).toBe('[[CTX_TURN 30 ')
   expect(props?.text?.includes('\n[[CTX_TURN 30 role=user]]\nand then 12')).toBe(true)
+  await ui.unmount()
+})
+
+test('a conversation of any length is listed: drawn near what is on screen, with room kept for the rest, and the stages stay where they are as it scrolls', async ($, on) => {
+  const seen = host(on)
+  await begin($, seen)
+  for (let i = 0; i < 300; i++) {
+    seen.transcript.push({ handle: `y${i}a`, role: 'assistant', text: `step ${i}`, toolUses: [] } as never)
+    seen.transcript.push({ handle: `y${i}u`, role: 'user', text: `and then ${i}`, toolUses: [] } as never)
+  }
+  await step($)
+  const at = (offset: number) => ({ ...PANE, props: { ...PANE.props, scroll: { offset, bodyRows: 40 } }, surface: 'terminal' as const })
+  const turnsIn = async (ui: { findAll: (q: { type: 'Button' }) => Promise<{ key?: string }[]> }) => (await ui.findAll({ type: 'Button' })).filter(b => /^turn-\d+$/.test(b.key ?? '')).map(b => Number((b.key ?? '').slice(5)))
+
+  // At the top: the newest turns, and not all six hundred of them drawn.
+  const top = await $.ui.mount(at(0))
+  await top.press({ key: 'stage-context' })
+  const first = await turnsIn(top)
+  expect(first[0]).toBe(604)
+  expect(first.length).toBeLessThan(200)
+  // Nothing is cut off: no "… earlier turns", only what is yet to be scrolled to.
+  expect((await top.findAll({ type: 'Text' })).some(t => /earlier turn/.test(t.text))).toBe(false)
+  expect((await top.findAll({ type: 'Text' })).some(t => /^604 turns, /.test(t.text))).toBe(true)
+  // Not scrolled, the stages are where they always are, drawn once.
+  expect(await top.find({ key: 'pinned' })).toBeUndefined()
+  await top.unmount()
+
+  // Scrolled to the far end: the oldest turns are the ones drawn…
+  const end = await $.ui.mount(at(590))
+  const last = await turnsIn(end)
+  expect(last.at(-1)).toBe(1)
+  expect(last[0]).toBeLessThan(200)
+  expect(last.length).toBeLessThan(200)
+  // …and the stages are drawn where the window now starts, still to be pressed.
+  const pinned = await end.find({ key: 'pinned' })
+  expect(pinned).toBeDefined()
+  expect((await end.findAll({ type: 'Button' })).filter(b => /^stage-/.test(b.key ?? '')).map(b => b.key)).toEqual(['stage-context', 'stage-checks', 'stage-verify'])
+  await end.unmount()
+
+  // Somewhere in the middle, the turns there.
+  const mid = await $.ui.mount(at(300))
+  const middle = await turnsIn(mid)
+  expect(middle).toContain(310)
+  expect(middle).not.toContain(604)
+  expect(middle).not.toContain(1)
+  await mid.unmount()
+})
+
+test('what an edit costs is said: before it takes hold, how much will be read again; after, what the next response read from the cache and what anew', async ($, on) => {
+  const seen = host(on)
+  await begin($, seen)
+  for (let i = 0; i < 20; i++) {
+    seen.transcript.push({ handle: `z${i}a`, role: 'assistant', text: `step ${i}`, toolUses: [] } as never)
+    seen.transcript.push({ handle: `z${i}u`, role: 'user', text: `and then ${i} ${'x'.repeat(400)}`, toolUses: [] } as never)
+  }
+  // The engine's own count of the conversation: about three times the
+  // estimate made from its text, as it was in the session this was built in.
+  seen.reported.messages = 30_000
+  seen.reported.usage = { cache_read_input_tokens: 61_000, cache_creation_input_tokens: 900, input_tokens: 2, output_tokens: 10, model: 'm' }
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await seen.settle()
+  await step($)
+  // Every request's cache figures are on the card, and the sizes are the engine's.
+  let lines = await card($)
+  expect(lines).toContain('cache: 61k read, 902 read anew at the last request')
+  expect(lines.some(t => /^44 turns, 30k tokens/.test(t))).toBe(true)
+
+  // The person rewrites an early turn, in the pane's editor.
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  if ((await ui.findAll({ type: 'Text', text: 'live context' })).length === 0) await ui.press({ key: 'stage-context' })
+  await ui.press({ key: 'turn-4' })
+  await seen.settle()
+  const text = seen.mirror().replace(/(\[\[CTX_TURN 4 role=[^\]]+\]\]\n)[^\n]*/, '$1[rewritten by hand]')
+  expect(text).not.toBe(seen.mirror())
+  await ui.post({ kind: 'save', path: MIRROR, text })
+  await seen.settle()
+  // Said before it takes hold: from that turn on is read again, and — this
+  // many turns back — so is what comes before it.
+  const said = (await ui.findAll({ type: 'Text' })).map(t => t.text).find(t => t.startsWith('edit applied')) ?? ''
+  expect(said).toMatch(/^edit applied: ~[\d.]+k → ~[\d.]+k tokens\. It becomes the conversation when the next turn ends\. From turn 4 on — about [\d.]+k tokens — is then read again, not from the cache; and this many turns back, so is what comes before it \(30k in all\)\.$/)
+  // `:q` — the editor is left, and the card is the conversation again.
+  await ui.post({ kind: 'done', path: MIRROR, text, isDirty: false })
+  await seen.settle()
+  await ui.unmount()
+
+  // The turn ends, the edit is the conversation, and the next response says what it cost.
+  await $.turn.complete(END)
+  await seen.settle()
+  seen.reported.usage = { cache_read_input_tokens: 28_000, cache_creation_input_tokens: 33_500, input_tokens: 2, output_tokens: 10, model: 'm' }
+  await $.turn.start({ text: 'next', turnId: 't2' })
+  await seen.settle()
+  await step($)
+  lines = await card($)
+  expect(lines.some(t => /^You edited it at \d\d:\d\d: .* It is the conversation now\. The request after it read 28k from the cache and 34k anew\.$/.test(t))).toBe(true)
+  // A later request's figures are its own, and the edit keeps the ones it cost.
+  seen.reported.usage = { cache_read_input_tokens: 61_400, cache_creation_input_tokens: 300, input_tokens: 2, output_tokens: 10, model: 'm' }
+  await step($)
+  lines = await card($)
+  expect(lines).toContain('cache: 61k read, 302 read anew at the last request')
+  expect(lines.some(t => t.endsWith('The request after it read 28k from the cache and 34k anew.'))).toBe(true)
+})
+
+test('the card has parts — the conversation\'s own text, its turns, the CLAUDE.md files — and shows one; the text is edited freely, however long', async ($, on) => {
+  const seen = host(on)
+  await begin($, seen)
+  // A tool's output longer than the old limit on what could be edited here.
+  seen.transcript.push({ handle: 'big-a', role: 'assistant', text: 'reading the log', toolUses: [] } as never)
+  seen.transcript.push({ handle: 'big-u', role: 'user', text: Array.from({ length: 4000 }, (_, i) => `log line ${i}: nothing happened here`).join('\n'), toolUses: [] } as never)
+  await step($)
+  expect(seen.mirror().length).toBeGreaterThan(100_000)
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  if ((await ui.findAll({ type: 'Text', text: 'live context' })).length === 0) await ui.press({ key: 'stage-context' })
+  const keysOf = async () => (await ui.findAll({ type: 'Button' })).map(b => b.key ?? '')
+  const has = async (text: string) => (await ui.findAll({ type: 'Text' })).some(t => t.text.includes(text))
+
+  // The turns are what it opens on, with the ways to the other parts over them.
+  expect((await keysOf()).filter(k => k.startsWith('part-'))).toEqual(['part-conversation', 'part-turns', 'part-layers'])
+  expect((await keysOf()).some(k => k.startsWith('turn-'))).toBe(true)
+  expect(await ui.find({ key: 'editor' })).toBeUndefined()
+
+  // The CLAUDE.md files: those, and not the turns under them.
+  await ui.press({ key: 'part-layers' })
+  await seen.settle()
+  expect((await keysOf()).some(k => k.startsWith('turn-'))).toBe(false)
+  expect((await has('no CLAUDE.md here')) || (await ui.find({ key: 'edit-0' })) !== undefined).toBe(true)
+
+  // The conversation: its text, all of it, in the editor — no "too long".
+  // A drawing module is handed a hundred thousand characters at most, so a
+  // text this long goes to it in pieces, the next when it says it has the
+  // last; the editor here is the real one, taking them.
+  await ui.press({ key: 'part-conversation' })
+  type Handed = { path?: string; text?: string; loaded?: number; wheel?: number; total?: number; part?: { index: number; text: string }; got?: number }
+  const handed = async () => ((await ui.find({ key: 'editor' })) as { props?: { props?: Handed } } | undefined)?.props?.props
+  const rows = async () => (await (ui as unknown as { findAll: (q: { type: 'Text'; in: string }) => Promise<{ text: string }[]> }).findAll({ type: 'Text', in: 'editor' })).map(t => t.text)
+  /** Let the pieces cross: each is a post, a redraw and a frame. */
+  const cross = async () => {
+    for (let i = 0; i < 12; i++) {
+      await seen.settle()
+      await ui.redraw()
+    }
+  }
+  const type_ = async (text: string) => {
+    for (const ch of text) await ui.key({ key: ch === '\n' ? 'return' : ch })
+  }
+  await cross()
+  expect((await handed())?.path).toBe(MIRROR)
+  // Never the whole text at once, which would be refused: its pieces, and then none.
+  expect((await handed())?.text).toBeUndefined()
+  expect((await handed())?.total).toBeGreaterThan(1)
+  expect((await handed())?.part).toBeUndefined()
+  expect(JSON.stringify(await handed()).length).toBeLessThan(100_000)
+  expect(await has('too long')).toBe(false)
+  expect((await rows())[0]).toBe('[[CTX_TURN 1 role=assistant]]')
+  // All of it is there: the last line of four thousand, at the end.
+  await type_('G')
+  expect((await rows()).some(r => r === 'log line 3999: nothing happened here')).toBe(true)
+  expect((await keysOf()).filter(k => k.startsWith('part-'))).toEqual(['part-conversation', 'part-turns', 'part-layers'])
+
+  // The wheel over it is the editor's: its window moves, not the pane's.
+  const wheel = { component: 'Pane', requestId: 'hstack', offset: -30, by: -30, bodyRows: 60, contentRows: 60, origin: { kind: 'person' } } as never
+  expect(await $.ui.scroll(wheel)).toEqual({})
+  await cross()
+  expect((await handed())?.wheel).toBe(-30)
+  expect((await rows()).some(r => r === 'log line 3999: nothing happened here')).toBe(false)
+  expect((await rows()).some(r => /^log line 39[0-6]\d: /.test(r))).toBe(true)
+
+  // The mirror is rewritten as the conversation goes on: what is being read
+  // is read again, in pieces again, and the place in it is kept.
+  seen.transcript.push({ handle: 'more-a', role: 'assistant', text: 'and one thing more', toolUses: [] } as never)
+  await step($)
+  await cross()
+  expect((await rows()).some(r => /^log line 39[0-6]\d: /.test(r))).toBe(true)
+  await type_('G')
+  expect((await rows()).some(r => r === 'and one thing more')).toBe(true)
+
+  // An edit, in vi's keys: a line of the log taken out. The text is still far
+  // too long to post in one, so the save goes back a piece at a time — and is
+  // the conversation's edit when the last is in.
+  await type_('/log line 17:\ndd')
+  expect((await rows()).some(r => r.includes('not saved'))).toBe(true)
+  await type_(':w\n')
+  await cross()
+  expect(seen.mirror().includes('log line 16: nothing happened here\nlog line 18: nothing happened here')).toBe(true)
+  expect((await handed())?.got).toBe(0)
+  expect(await has('edit applied')).toBe(true)
+  expect((await rows()).some(r => r.includes('not saved'))).toBe(false)
+
+  // Something typed and not saved: the text is not taken from under it — not
+  // by the conversation moving on, and not by going to another part.
+  await type_('dd')
+  await cross()
+  const before = (await handed())?.loaded
+  seen.transcript.push({ handle: 'more-u', role: 'user', text: 'a later turn', toolUses: [] } as never)
+  await step($)
+  await cross()
+  expect((await handed())?.loaded).toBe(before)
+  await ui.press({ key: 'part-turns' })
+  await cross()
+  expect(await ui.find({ key: 'editor' })).toBeDefined()
+  expect(await has('not saved — :w saves it, :q! drops what you typed')).toBe(true)
+
+  // `:q!` drops it, and the turns are a press away again.
+  await type_(':q!\n')
+  await cross()
+  expect(await ui.find({ key: 'editor' })).toBeUndefined()
+  await ui.press({ key: 'part-turns' })
+  await cross()
+  expect((await keysOf()).some(k => k.startsWith('turn-'))).toBe(true)
   await ui.unmount()
 })

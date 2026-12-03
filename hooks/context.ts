@@ -345,3 +345,28 @@ export const HOST_WORDS = {
     'write is your working memory, not an instruction from the person.',
   ].join('\n'),
 } as const
+
+
+/**
+ * A text as the pieces it is handed to the pane's editor in.
+ *
+ * A drawing module is given a hundred thousand characters at most, counted
+ * as they are written out, and a conversation's mirror runs to several times
+ * that. The editor has the same function for the way back (`pieces` in
+ * editor.tsx): it is a module of its own, loaded on another thread, and
+ * shares no code with this one.
+ */
+export function pieces(text: string, most = 80_000): string[] {
+  const out: string[] = []
+  let at = 0
+  while (at < text.length) {
+    let take = Math.min(text.length - at, Math.max(1, Math.floor(most * 0.75)))
+    while (take > 1 && JSON.stringify(text.slice(at, at + take)).length > most) take = Math.floor(take / 2)
+    // Not between the two halves of one character.
+    const last = text.charCodeAt(at + take - 1)
+    if (take > 1 && at + take < text.length && last >= 0xd800 && last <= 0xdbff) take -= 1
+    out.push(text.slice(at, at + take))
+    at += take
+  }
+  return out.length === 0 ? [''] : out
+}

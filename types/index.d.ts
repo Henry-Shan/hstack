@@ -111,6 +111,14 @@ export type HstackStages = {
    * closed the card. Absent, the card follows what is happening.
    */
   selected?: HstackStageName | null
+  /**
+   * Which part of the Context card is shown, where there is more than one:
+   * the conversation's turns, or the CLAUDE.md layers. The conversation's
+   * own text is the third, and is the editor open on its mirror.
+   */
+  view?: 'turns' | 'layers'
+  /** The rows the wheel has asked the open editor to move by, summed: the editor scrolls itself. */
+  wheel?: number
   /** The journey whose steps the Verify card shows, by test id, when the person picked one. */
   test?: string
   /** The CLAUDE.md layer open in the Context card's editor, by absolute path. */
@@ -153,6 +161,10 @@ export type HstackDoc = {
 /** How full the context window is, as the status line has it. */
 /** Live context: where the mirror is, what is waiting to become the transcript, and what was last done. */
 export type HstackContext = {
+  /** Counts the times the mirror's text has been written anew: what is shown of it is out of date when this has moved on. */
+  rev?: number
+  /** What the last response read from the prompt cache, and what it had to read anew (written to the cache, or not cached at all). */
+  cache?: { read: number; written: number; at: number }
   /** The person switched it on in this session. */
   isOn: boolean
   /** The mirror file. */
@@ -165,6 +177,10 @@ export type HstackContext = {
   pending?: { items: ({ row: number } | { role: 'user' | 'assistant'; text: string })[]; count: number; digest: string }
   /** What became of the last edit: made by whom, how big before and after, and where it stands. */
   last?: {
+    /** The first response after this edit became the conversation has not come back yet: its cache figures are this edit's cost. */
+    isCostDue?: true
+    /** What that response read from the cache and what it read anew. */
+    cost?: { read: number; written: number }
     at: number
     by: 'claude' | 'you'
     /** `accepted`: waiting for the turn to end. `applied`: it is the transcript. `void`: the transcript changed under it. */

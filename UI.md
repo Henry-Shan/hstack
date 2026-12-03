@@ -230,7 +230,11 @@ hstack                                           verified
   CLAUDE.md was lost that way, and restored only because a session still
   held its text; the third is what "when I click edit it shrinks to nothing"
   was. So the editor is a drawing module: lines wrapped to the card, a
-  cursor, the keys an editor has, Enter a new line, `ctrl+s` to save. Where
+  cursor, Enter a new line, `ctrl+s` to save. Its keys are vi's, as the
+  person it was built for asked — normal mode first, operators with motions
+  and counts, `V` for lines, `u`, `/`, `:w`, `:q` — and one of them cannot
+  be: Escape is the surface's, taken before a drawing module hears it, so
+  insert mode is left with `jk`. Where
   a surface cannot run one, the field is still used, drawn under a new
   address after every Enter.
 - **Typing has to reach the editor, so editing takes the window.** `edit`,
@@ -268,10 +272,32 @@ hstack                                           verified
 - **The conversation is listed whole, and a turn is a way in.** The card
   first showed the last twelve turns under "… 138 earlier turns": the person
   it was built for wanted to scroll it and edit it where it is. Every turn
-  the drawing can hold (two hundred) is a row, newest first, so that what is
-  moving is at the top and scrolling goes back; a row pressed opens the
-  editor on the mirror with that turn leading the window. The layers' names
-  moved to the top of the card, since the layers are now a long way down.
+  is a row, newest first, so that what is moving is at the top and scrolling
+  goes back; a row pressed opens the editor on the mirror with that turn
+  leading the window. A cap of two hundred was tried and met at once ("… 73
+  earlier turns: in the editor — let me scroll!"), so only the rows near
+  what is on screen are drawn, with room kept for the rest, and length is no
+  limit. The layers' names moved to the top of the card, since the layers
+  are now a long way down.
+- **The Context card has parts.** Everything was in one column: the turns,
+  then every layer. The conversation's own text was nowhere — a list of
+  first lines, with the text behind a button and a limit ("5891 lines: too
+  long to edit in a field here"). The card now shows one of three parts,
+  named over it: the conversation, which is its mirror in the editor, whole;
+  its turns; the CLAUDE.md files. The limit was the surface's — a drawing
+  module is handed a hundred thousand characters at most — so a longer text
+  crosses in pieces, each asked for when the last has arrived, and a save
+  comes back the same way. The wheel over an editor is the editor's: the
+  pane hears it and passes it on, since the editor has its own window on a
+  text far longer than the card. A text being read is read again when the
+  conversation moves on, and its place kept; a text with something typed in
+  it is left alone, and is not left for another part unasked.
+- **The stages stay; the card scrolls.** A pane scrolls as one thing, so
+  the three stages went out of sight with the first screen of a long card.
+  Once the pane is scrolled they are drawn again where its window starts,
+  over a ground of blanks — in the whole window, the rail on the left stays
+  as the card on the right moves. Pressing a stage from there shows its
+  card from the top.
 - **The conversation changing is seen without asking.** With live context
   on, the Context row itself says how big the conversation is and who last
   edited it, when, and from what size to what; each edit, and each thing

@@ -1067,11 +1067,17 @@ test('a layer is edited where it is read, in an editor of hstack\'s own: Enter i
   expect(rows.filter(r => long.includes(r.trim()) && r.trim() !== '').map(r => r.trim()).join(' ')).toBe(long)
   expect(rows.some(r => r.includes('…'))).toBe(false)
 
-  // Typing changes nothing on disk, and Enter is a new line — not a save.
+  // Its keys are vi's: it opens in normal mode, where a letter is a command
+  // and types nothing…
   await ui.key({ key: 'pagedown' })
-  await keys(ui, 'Never use npm.\nUse pnpm.')
+  await keys(ui, 'hjjl')
+  expect((await shownIn(ui)).some(r => r.includes('not saved'))).toBe(false)
+  // …and `i` is where typing begins. It changes nothing on disk, and Enter
+  // is a new line — not a save.
+  await keys(ui, 'iNever use npm.\nUse pnpm.')
   expect(seen.written).toEqual([])
-  expect((await shownIn(ui)).some(r => r.includes('line 5 of 5 · not saved'))).toBe(true)
+  expect((await shownIn(ui)).some(r => r.includes('-- INSERT --'))).toBe(true)
+  expect((await shownIn(ui)).some(r => r.includes('5/5 · not saved'))).toBe(true)
 
   // ctrl+s saves what is in the editor, against the version that was read —
   // after a copy of the file as it stood has been kept.

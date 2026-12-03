@@ -127,7 +127,7 @@ function listed(doc: Shown, rows: readonly Row[]): NonNullable<HstackContext['tu
       n: at < doc.protect ? 0 : at - doc.protect + 1,
       role: at < doc.protect ? 'task' : (m.role ?? 'user'),
       tokens: approxTokens([m]),
-      says: (text.split('\n').find(line => line.trim() !== '' && line.trim() !== '[context note]') ?? '').slice(0, 120),
+      says: (text.split('\n').find(line => line.trim() !== '' && line.trim() !== '[context note]') ?? '').slice(0, 96),
       // Written in a message's place: by an edit still waiting, or one that is the transcript now.
       ...((item !== undefined && !('row' in item)) || (row !== undefined && isNote(row)) ? { isNote: true as const } : {}),
     }
@@ -151,7 +151,8 @@ async function write($: Engine, policy: Policy, size: Size): Promise<void> {
     await update($, context, s => ({ ...s, pending: undefined, ...(s.last !== undefined && s.last.state === 'accepted' ? { last: { ...s.last, state: 'void' as const } } : {}) }))
   }
   const doc = show(items, rows)
-  if (shown === undefined || shown.path !== state.path || shown.doc.text !== doc.text) await $.fs.write(state.path, doc.text)
+  const isNew = shown === undefined || shown.path !== state.path || shown.doc.text !== doc.text
+  if (isNew) await $.fs.write(state.path, doc.text)
   shown = { doc, rows, path: state.path }
   const tokens = countTokens(doc.messages)[0]
   // What `hstack ctx status` prints: the original's reply to `context_status`.
@@ -167,7 +168,7 @@ async function write($: Engine, policy: Policy, size: Size): Promise<void> {
   // The card lists the conversation to be scrolled through: the task, and
   // the newest turns up to what one drawing can hold.
   const turns = listed(doc, rows)
-  await update($, context, s => ({ ...s, tokens, status, turns: [...turns.filter(t => t.n === 0), ...turns.filter(t => t.n !== 0).slice(-LISTED)], count: turns.length - doc.protect }))
+  await update($, context, s => ({ ...s, tokens, status, turns: [...turns.filter(t => t.n === 0), ...turns.filter(t => t.n !== 0).slice(-LISTED)], count: turns.length - doc.protect, ...(isNew ? { rev: (s.rev ?? 0) + 1 } : {}) }))
 }
 
 /** What came of reading the mirror back: nothing, or the original's note and where the edit stands. */
@@ -396,7 +397,7 @@ export async function answer($: Engine, e: SessionCompactInput, next: (e: Sessio
     ...s,
     pending: undefined,
     applied: s.applied + 1,
-    ...(s.last !== undefined ? { last: { ...s.last, state: 'applied' as const, via: mine ? ('turn' as const) : ('window' as const) } } : {}),
+    ...(s.last !== undefined ? { last: { ...s.last, state: 'applied' as const, via: mine ? ('turn' as const) : ('window' as const), isCostDue: true as const } } : {}),
     // Back under the limit by its own edit: the final turn is there to be granted again.
     ...(s.budget !== undefined ? { budget: { ...s.budget, isFinalized: false } } : {}),
   }))
@@ -404,8 +405,27 @@ export async function answer($: Engine, e: SessionCompactInput, next: (e: Sessio
   return { messages, tokensBefore: before, tokensAfter: tokens }
 }
 
-/** How many turns the card is given: a drawing holds a hundred thousand characters, and the layers are in it too. */
-export const LISTED = 200
+/** How many turns the card is given. All of them, short of a conversation no one scrolls: the card draws only the ones near what is on screen. */
+export const LISTED = 5000
+
+/**
+ * A response came back: what it read from the prompt cache and what it had
+ * to read anew. Kept for the card — and, where it is the first response
+ * since an edit became the conversation, kept with that edit as its cost.
+ */
+export async function metered($: Engine, usage: { cache_read_input_tokens?: number; cache_creation_input_tokens?: number; input_tokens?: number } | null): Promise<void> {
+  if (usage === null) return
+  const read_ = usage.cache_read_input_tokens ?? 0
+  const written = (usage.cache_creation_input_tokens ?? 0) + (usage.input_tokens ?? 0)
+  if (read_ === 0 && written === 0) return
+  const at = await $.clock.now()
+  await update($, context, s => {
+    if (!s.isOn) return s
+    const due = s.last !== undefined && s.last.isCostDue === true
+    const { isCostDue: _isCostDue, ...last } = s.last ?? ({} as NonNullable<HstackContext['last']>)
+    return { ...s, cache: { read: read_, written, at }, ...(s.last !== undefined ? { last: due ? { ...last, cost: { read: read_, written } } : s.last } : {}) }
+  })
+}
 
 const LEDGER = /^\[context note\]\n\[SYSTEM NOTICE — CONTEXT LIMIT HIT/
 
