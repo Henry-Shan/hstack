@@ -1378,6 +1378,17 @@ test('with a voice server here, one player row: play reads the last reply, pause
   await ui.press({ key: 'voice-rate' })
   expect(voice.asked.filter(a => a.path === '/rate').at(-1)?.query.value).toBe('1.5')
   expect(await label('voice-rate')).toBe('1.5×')
+
+  // With the whole window the rows stand in a rail: the player fits it, on one line.
+  await ui.unmount()
+  for (const bodyColumns of [120, 200]) {
+    const whole = await $.ui.mount({ ...PANE, surface: 'terminal', props: { ...PANE.props, placement: 'full', bodyColumns } })
+    const rail = Math.max(44, Math.min(60, Math.round(bodyColumns * 0.3)))
+    const bar = ((await whole.find({ key: 'voice-bar' }))?.text ?? '').trim()
+    expect(bar.length).toBeGreaterThan(5)
+    expect(2 + 3 + 3 + 3 + '1.5×'.length + 5 + bar.length).toBeLessThanOrEqual(rail)
+    await whole.unmount()
+  }
 })
 
 test('a paragraph of a reply in the conversation, clicked, is read from there; with no voice server the conversation is drawn as ever', async ($, on) => {

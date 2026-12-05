@@ -400,7 +400,7 @@ export async function voiceRows($: Engine, table: Table, isTerminal: boolean, ac
             <Button key="voice-next" plain onPress={() => step($, 1)}>
               <Text dimColor={!canStep}>{' ▷ '}</Text>
             </Button>
-            <Box flexGrow={1}>
+            <Box key="voice-bar" flexGrow={1}>
               <Text color={isPlaying ? 'claude' : undefined} dimColor={!isPlaying}>
                 {'━'.repeat(filled)}
               </Text>
