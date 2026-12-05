@@ -361,7 +361,7 @@ export async function teamCommand($: Engine, args: string): Promise<string | nul
     const c: Config = {
       url: (url ?? prior.url ?? '').replace(/\/+$/, ''),
       secret: secret ?? prior.secret ?? '',
-      name: (name ?? ((await read($, team)).name || (await defaultName($)))).slice(0, 64),
+      name: (name !== undefined && !/^<.*>$/.test(name) ? name : (await read($, team)).name || (await defaultName($))).slice(0, 64),
       room: room ?? prior.room ?? 'main',
     }
     if (!/^https?:\/\//.test(c.url) || c.secret === '') return 'Usage: /hstack team join <hub url> <secret> [name] [room] — or /hstack team host to start a hub here.'
@@ -396,19 +396,62 @@ export async function endTeam($: Engine): Promise<void> {
 type Table = ReturnType<Engine['ui']['resolve']>
 
 /** One quiet row while in a room: where, and who else is there. */
+/** The invite for this room: the join command, with the secret this session holds. */
+async function invite($: Engine): Promise<string | null> {
+  const c = await config($)
+  return c === null ? null : `/hstack team join ${c.url} ${c.secret} <their-name> ${c.room}`
+}
+
+/** The pane's buttons: what each does, said in a toast, since nothing else answers a click. */
+async function press($: Engine, what: 'host' | 'join' | 'invite' | 'leave'): Promise<void> {
+  try {
+    if (what === 'host') return void $.ui.toast(await host($))
+    if (what === 'leave') {
+      await leave($)
+      return void $.ui.toast('Left the team room.')
+    }
+    if (what === 'invite') {
+      const text = await invite($)
+      if (text === null) return void $.ui.toast('No invite: this session does not hold the room’s secret.')
+      await $.ui.copy({ text })
+      return void $.ui.toast('Invite copied: it holds the secret, so send it privately. They copy it and press join.')
+    }
+    // Join: the invite a teammate sent, from the clipboard.
+    const { stdout } = await $.process.run(['pbpaste'], { timeoutMs: 3000 })
+    const m = /team join\s+(https?:\/\/\S+)\s+(\S+)(?:\s+(\S+))?(?:\s+(\S+))?/.exec(stdout)
+    if (m === null) return void $.ui.toast('Copy the invite a teammate sent you, then press join.')
+    const args = ['team', 'join', m[1], m[2], ...(m[3] !== undefined ? [m[3]] : []), ...(m[4] !== undefined ? [m[4]] : [])]
+    $.ui.toast((await teamCommand($, args.join(' '))) ?? '')
+  } catch (err) {
+    $.ui.toast(`Team: ${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
 export async function teamRow($: Engine, table: Table, isTerminal: boolean): Promise<{ rows: RenderChildren; count: number } | null> {
   const t = await read($, team)
-  if (!t.isOn) return null
-  const { Box, Text } = table
+  const { Box, Button, Text } = table
+  const button = (key: string, label: string, what: Parameters<typeof press>[1]) => (
+    <Button key={key} plain onPress={() => void press($, what)}>
+      <Text dimColor>{` ${label} `}</Text>
+    </Button>
+  )
   return {
     rows: (
       <Box key="team" flexDirection="row" gap={1} paddingLeft={isTerminal ? 3 : 0}>
-        <Text color={t.peers.length > 0 ? 'success' : undefined} dimColor={t.peers.length === 0}>
+        <Text color={t.isOn && t.peers.length > 0 ? 'success' : undefined} dimColor={!t.isOn || t.peers.length === 0}>
           ⇄
         </Text>
-        <Text dimColor wrap="truncate-end">
-          {`${t.room} · ${t.peers.length > 0 ? t.peers.join(', ') : 'nobody else yet'}`}
-        </Text>
+        {t.isOn ? (
+          <Box key="team-room" flexGrow={1}>
+            <Text dimColor wrap="truncate-end">
+              {`${t.room} · ${t.peers.length > 0 ? t.peers.join(', ') : 'nobody else yet'}`}
+            </Text>
+          </Box>
+        ) : (
+          <Box key="team-room" flexGrow={1} />
+        )}
+        {t.isOn ? button('team-invite', 'invite', 'invite') : button('team-host', 'host', 'host')}
+        {t.isOn ? button('team-leave', 'leave', 'leave') : button('team-join', 'join', 'join')}
       </Box>
     ),
     count: 1,

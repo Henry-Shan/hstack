@@ -122,7 +122,7 @@ function host(on: On, stream: (argv: readonly string[]) => string, project: obje
   const statuses: (string | undefined)[] = []
   const opened: string[] = []
   const opens: { columns?: number; placement?: string; focus?: true }[] = []
-  const answers = { journeys: 'null', project: JSON.stringify(project), sleep: '', tailscale: '', openHubs: '0\n' }
+  const answers = { journeys: 'null', project: JSON.stringify(project), sleep: '', tailscale: '', openHubs: '0\n', clipboard: '' }
   const keeping = { fails: false }
   on('command.register', () => ({ value: { command: 'hstack' } }))
   // Whether a surface draws the pane: it does, unless a test says why not —
@@ -207,7 +207,7 @@ function host(on: On, stream: (argv: readonly string[]) => string, project: obje
   on('process.run', (_, e) => {
     ran.push(e.argv)
     stdins.push(e.init?.stdin)
-    const stdout = e.argv.includes('journeys') ? answers.journeys : e.argv.includes('project') ? answers.project : e.argv.includes('keep') ? '/backups/copy' : e.argv.join(' ').includes('command -v cc-sleep') ? answers.sleep : e.argv.join(' ').includes('id -un') ? 'me@mac\n' : e.argv.join(' ').includes('tailscale ip') ? answers.tailscale : e.argv.join(' ').includes('lsof -nP') ? answers.openHubs : ''
+    const stdout = e.argv.includes('journeys') ? answers.journeys : e.argv.includes('project') ? answers.project : e.argv.includes('keep') ? '/backups/copy' : e.argv.join(' ').includes('command -v cc-sleep') ? answers.sleep : e.argv.join(' ').includes('id -un') ? 'me@mac\n' : e.argv.join(' ').includes('tailscale ip') ? answers.tailscale : e.argv.join(' ').includes('lsof -nP') ? answers.openHubs : e.argv[0] === 'pbpaste' ? answers.clipboard : ''
     const exitCode = e.argv.includes('keep') && keeping.fails ? 1 : 0
     return { value: { exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
@@ -1556,6 +1556,52 @@ test('/hstack team host starts the hub on this Mac alone, or on Tailscale where 
   await seen.settle()
   expect(seen.stdins.some(t => t?.startsWith('RELAY_URL=http://127.0.0.1:8790\n'))).toBe(true)
   await $.command.run({ ...COMMAND, args: 'team leave' })
+})
+
+test('the team row is clicked, not typed: host and join outside a room — join takes the invite on the clipboard — then invite and leave', async ($, on) => {
+  const seen = host(on, argv => (argv[0] === 'curl' ? sse() : PASSING))
+  const hub = relayHub(on)
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__hstack__${e.name}` } }) as never)
+  const toasts: string[] = []
+  const copied: string[] = []
+  on('ui.toast', (_, e) => {
+    toasts.push(e.text)
+    return { value: undefined }
+  })
+  on('ui.copy', (_, e) => {
+    copied.push(e.text)
+    return { value: undefined as never }
+  })
+  await begin($, seen)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const label = async (key: string) => ((await ui.find({ key }))?.text ?? '').trim()
+  expect([await label('team-host'), await label('team-join')]).toEqual(['host', 'join'])
+
+  // Nothing on the clipboard: it says how, and joins nothing.
+  await ui.press({ key: 'team-join' })
+  await seen.settle()
+  expect(toasts.at(-1)).toContain('Copy the invite')
+  expect(hub.asked.filter(a => a.path.startsWith('/rooms'))).toEqual([])
+
+  // The invite a teammate sent, copied: one press joins, under this session's own name.
+  seen.answers.clipboard = 'join me: /hstack team join http://100.64.1.2:8790 inv-Secret <their-name> main\n'
+  await ui.press({ key: 'team-join' })
+  await seen.settle()
+  expect(toasts.at(-1)).toContain('Joined room main as me@mac')
+  expect(hub.asked.some(a => a.path.startsWith('/rooms') && a.auth === 'Bearer inv-Secret')).toBe(true)
+  expect((await texts(ui)).some(t => t.includes('main · '))).toBe(true)
+  expect([await label('team-invite'), await label('team-leave')]).toEqual(['invite', 'leave'])
+
+  // Invite: the same line, for the next teammate, on the clipboard.
+  await ui.press({ key: 'team-invite' })
+  await seen.settle()
+  expect(copied.at(-1)).toBe('/hstack team join http://100.64.1.2:8790 inv-Secret <their-name> main')
+
+  await ui.press({ key: 'team-leave' })
+  await seen.settle()
+  expect(toasts.at(-1)).toBe('Left the team room.')
+  expect(await label('team-host')).toBe('host')
+  await ui.unmount()
 })
 
 test('/hstack team join with nothing saved and nothing given says how, and touches nothing', async ($, on) => {
