@@ -261,7 +261,10 @@ async function join($: Engine, c: Config): Promise<string> {
     const now = await read($, team)
     const isUs = listening !== undefined && now.isOn && now.url === c.url && now.room === c.room && now.name === c.name
     const taken = ((await hub($, c, `/rooms/${c.room}/peers`)) as { peers?: string[] }).peers ?? []
-    if (!isUs && taken.includes(c.name)) c = { ...c, name: `${c.name.slice(0, 58)}-${(await $.session.id()).slice(0, 4)}` }
+    if (!isUs && taken.includes(c.name)) {
+      const name = ANIMALS.includes(c.name) ? await freeAnimal($, taken) : `${c.name.slice(0, 58)}-${(await $.session.id()).slice(0, 4)}`
+      c = { ...c, name }
+    }
     // Start after what is there: a room's history is read with team_history, not replayed as new.
     const recent = (await hub($, c, `/rooms/${c.room}/messages?limit=1`)) as Message[]
     const lastId = recent.at(-1)?.id ?? 0
@@ -327,7 +330,7 @@ async function host($: Engine): Promise<string> {
   if (secret === '') return 'The hub is running, but its secret is not in hub.env: join with /hstack team join <url> <secret>.'
   // This session's own name and room, never another session's saved ones.
   const now = await read($, team)
-  const name = now.name !== '' ? now.name : await defaultName($)
+  const name = await nameFor($)
   const room = now.room
   await writeConfig($, { url: local, secret, name, room })
   const joined = await join($, { url: local, secret, name, room })
@@ -342,13 +345,47 @@ async function host($: Engine): Promise<string> {
   return `${joined} The hub runs on this machine; ${reach}. An invite is on your clipboard: it holds the secret, so send it privately.`
 }
 
-async function defaultName($: Engine): Promise<string> {
-  try {
-    const { stdout } = await $.process.run(['/bin/sh', '-c', 'id -un'], { timeoutMs: 3000 })
-    return `${stdout.trim().slice(0, 50) || 'claude'}-${(await $.session.id()).slice(0, 4)}`
-  } catch {
-    return 'claude'
+/** Names given where none was: an animal, as a shared document names its visitors. */
+const ANIMALS = [
+  'dolphin', 'otter', 'panda', 'koala', 'fox', 'owl', 'penguin', 'rabbit', 'turtle', 'tiger',
+  'whale', 'seal', 'deer', 'bear', 'wolf', 'lion', 'zebra', 'giraffe', 'hedgehog', 'squirrel',
+  'beaver', 'badger', 'falcon', 'swan', 'duck', 'frog', 'gecko', 'lynx', 'moose', 'orca',
+  'puffin', 'raccoon', 'sloth', 'walrus', 'yak', 'camel', 'hamster', 'llama', 'parrot', 'octopus',
+]
+
+/** Where this session starts in the list: the same animal each time it joins. */
+async function animalIndex($: Engine): Promise<number> {
+  let h = 0x811c9dc5
+  for (const ch of await $.session.id()) h = Math.imul(h ^ ch.charCodeAt(0), 0x01000193) >>> 0
+  return h % ANIMALS.length
+}
+
+/** The first animal from this session's own that nobody in the room has; its mark after it where all are taken. */
+async function freeAnimal($: Engine, taken: readonly string[]): Promise<string> {
+  const at = await animalIndex($)
+  for (let k = 0; k < ANIMALS.length; k++) {
+    const name = ANIMALS[(at + k) % ANIMALS.length] as string
+    if (!taken.includes(name)) return name
   }
+  return `${ANIMALS[at]}-${(await $.session.id()).slice(0, 4)}`
+}
+
+/** Names hstack gave before the animals: the account's, with the machine or the session after it. */
+async function isOldDefault($: Engine, name: string): Promise<boolean> {
+  try {
+    const user = (await $.process.run(['/bin/sh', '-c', 'id -un'], { timeoutMs: 3000 })).stdout.trim()
+    return user !== '' && (name.startsWith(`${user}@`) || (name.startsWith(`${user}-`) && /-[0-9a-f]{4}$/.test(name)))
+  } catch {
+    return false
+  }
+}
+
+/** The name to join under: the one given; else the one this session kept, where someone chose it; else an animal. */
+async function nameFor($: Engine, given?: string): Promise<string> {
+  if (given !== undefined && given !== '' && !/^<.*>$/.test(given)) return given.slice(0, 64)
+  const kept = (await read($, team)).name
+  if (kept !== '' && !(await isOldDefault($, kept))) return kept
+  return freeAnimal($, [])
 }
 
 /** `/hstack team …`: the answer to show, or null where the args are not the team's. */
@@ -367,7 +404,7 @@ export async function teamCommand($: Engine, args: string): Promise<string | nul
     const c: Config = {
       url: (url ?? prior.url ?? '').replace(/\/+$/, ''),
       secret: secret ?? prior.secret ?? '',
-      name: (name !== undefined && !/^<.*>$/.test(name) ? name : (await read($, team)).name || (await defaultName($))).slice(0, 64),
+      name: await nameFor($, name),
       room: room ?? prior.room ?? 'main',
     }
     if (!/^https?:\/\//.test(c.url) || c.secret === '') return 'Usage: /hstack team join <hub url> <secret> [name] [room] — or /hstack team host to start a hub here.'
@@ -388,6 +425,10 @@ export async function resumeTeam($: Engine): Promise<void> {
   if (!(await read($, team)).isOn) return
   const c = await config($)
   if (c === null) return
+  if (await isOldDefault($, c.name)) {
+    await join($, { ...c, name: await freeAnimal($, []) })
+    return
+  }
   await addTools($)
   $.clock.after(0, () => listen($, c))
 }

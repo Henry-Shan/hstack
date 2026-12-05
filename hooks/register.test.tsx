@@ -1605,7 +1605,7 @@ test('the team row is clicked, not typed: host and join outside a room — join 
   seen.answers.clipboard = 'join me: /hstack team join http://100.64.1.2:8790 inv-Secret <their-name> main\n'
   await ui.press({ key: 'team-join' })
   await seen.settle()
-  expect(toasts.at(-1)).toContain('Joined room main as me@mac')
+  expect(toasts.at(-1)).toContain('Joined room main as tiger')
   expect(hub.asked.some(a => a.path.startsWith('/rooms') && a.auth === 'Bearer inv-Secret')).toBe(true)
   expect((await texts(ui)).some(t => t === 'main')).toBe(true)
   expect([await label('team-invite'), await label('team-leave')]).toEqual(['invite', 'leave'])
@@ -1620,6 +1620,29 @@ test('the team row is clicked, not typed: host and join outside a room — join 
   expect(toasts.at(-1)).toBe('Left the team room.')
   expect(await label('team-host')).toBe('host')
   await ui.unmount()
+})
+
+test('with no name given a session joins as an animal — its own each time, the next free one where the room has it — and an old account name gives way to one', async ($, on) => {
+  const seen = host(on, argv => (argv[0] === 'curl' ? sse() : PASSING))
+  const hub = relayHub(on)
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__hstack__${e.name}` } }) as never)
+  await begin($, seen)
+  const invite = 'team join http://10.0.0.2:8790 s3cret-Key <their-name> main'
+  expect((await $.command.run({ ...COMMAND, args: invite })).text).toContain('as tiger')
+  await $.command.run({ ...COMMAND, args: 'team leave' })
+  // Another session is the tiger here: this one is the next animal.
+  hub.peers.push('tiger')
+  expect((await $.command.run({ ...COMMAND, args: invite })).text).toContain('as whale with bob, tiger')
+  await $.command.run({ ...COMMAND, args: 'team leave' })
+  // A name hstack once made of the account is not kept; one a person chose is.
+  hub.peers.splice(hub.peers.indexOf('tiger'), 1)
+  await $.command.run({ ...COMMAND, args: 'team join http://10.0.0.2:8790 s3cret-Key me@mac@laptop main' })
+  await $.command.run({ ...COMMAND, args: 'team leave' })
+  expect((await $.command.run({ ...COMMAND, args: invite })).text).toContain('as tiger')
+  await $.command.run({ ...COMMAND, args: 'team leave' })
+  await $.command.run({ ...COMMAND, args: 'team join http://10.0.0.2:8790 s3cret-Key captain main' })
+  await $.command.run({ ...COMMAND, args: 'team leave' })
+  expect((await $.command.run({ ...COMMAND, args: invite })).text).toContain('as captain')
 })
 
 test('/hstack team join with nothing saved and nothing given says how, and touches nothing', async ($, on) => {
