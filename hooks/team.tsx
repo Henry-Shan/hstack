@@ -262,8 +262,7 @@ async function join($: Engine, c: Config): Promise<string> {
     const isUs = listening !== undefined && now.isOn && now.url === c.url && now.room === c.room && now.name === c.name
     const taken = ((await hub($, c, `/rooms/${c.room}/peers`)) as { peers?: string[] }).peers ?? []
     if (!isUs && taken.includes(c.name)) {
-      const name = ANIMALS.includes(c.name) ? await freeAnimal($, taken) : `${c.name.slice(0, 58)}-${(await $.session.id()).slice(0, 4)}`
-      c = { ...c, name }
+      c = { ...c, name: await freeAnimal($, taken) }
     }
     // Start after what is there: a room's history is read with team_history, not replayed as new.
     const recent = (await hub($, c, `/rooms/${c.room}/messages?limit=1`)) as Message[]
@@ -335,7 +334,7 @@ async function host($: Engine): Promise<string> {
   await writeConfig($, { url: local, secret, name, room })
   const joined = await join($, { url: local, secret, name, room })
   // Where a teammate reaches the hub: the address it listens on.
-  const invite = `/hstack team join http://${bind}:${PORT} ${secret} <their-name> ${room}`
+  const invite = `/hstack team join http://${bind}:${PORT} ${secret} ${room}`
   try {
     await $.ui.copy({ text: invite })
   } catch {
@@ -370,22 +369,15 @@ async function freeAnimal($: Engine, taken: readonly string[]): Promise<string> 
   return `${ANIMALS[at]}-${(await $.session.id()).slice(0, 4)}`
 }
 
-/** Names hstack gave before the animals: the account's, with the machine or the session after it. */
-async function isOldDefault($: Engine, name: string): Promise<boolean> {
-  try {
-    const user = (await $.process.run(['/bin/sh', '-c', 'id -un'], { timeoutMs: 3000 })).stdout.trim()
-    return user !== '' && (name.startsWith(`${user}@`) || (name.startsWith(`${user}-`) && /-[0-9a-f]{4}$/.test(name)))
-  } catch {
-    return false
-  }
+/** One of the animals, or one with a session's mark where every animal was taken. */
+function isAnimal(name: string): boolean {
+  return ANIMALS.includes(name.replace(/-[0-9a-z]{4}$/, ''))
 }
 
-/** The name to join under: the one given; else the one this session kept, where someone chose it; else an animal. */
-async function nameFor($: Engine, given?: string): Promise<string> {
-  if (given !== undefined && given !== '' && !/^<.*>$/.test(given)) return given.slice(0, 64)
+/** Every name is an animal: the one this session has, else its own free one. */
+async function nameFor($: Engine): Promise<string> {
   const kept = (await read($, team)).name
-  if (kept !== '' && !(await isOldDefault($, kept))) return kept
-  return freeAnimal($, [])
+  return isAnimal(kept) ? kept : freeAnimal($, [])
 }
 
 /** `/hstack team …`: the answer to show, or null where the args are not the team's. */
@@ -399,15 +391,18 @@ export async function teamCommand($: Engine, args: string): Promise<string | nul
     return 'Left the team room.'
   }
   if (verb === 'join') {
-    const [url, secret, name, room] = words.slice(2)
+    const rest = words.slice(2)
+    const [url, secret] = rest
+    // An older invite carried a name before the room: names are animals now, so only the room counts.
+    const room = rest.length >= 4 ? rest[3] : rest[2]
     const prior = await readConfig($)
     const c: Config = {
       url: (url ?? prior.url ?? '').replace(/\/+$/, ''),
       secret: secret ?? prior.secret ?? '',
-      name: await nameFor($, name),
+      name: await nameFor($),
       room: room ?? prior.room ?? 'main',
     }
-    if (!/^https?:\/\//.test(c.url) || c.secret === '') return 'Usage: /hstack team join <hub url> <secret> [name] [room] — or /hstack team host to start a hub here.'
+    if (!/^https?:\/\//.test(c.url) || c.secret === '') return 'Usage: /hstack team join <hub url> <secret> [room] — or /hstack team host to start a hub here.'
     if (!ROOM_RE.test(c.room)) return `"${c.room}" is not a room name: letters, digits, _ and -, at most 40.`
     if (url !== undefined) await writeConfig($, c)
     return join($, c)
@@ -425,7 +420,7 @@ export async function resumeTeam($: Engine): Promise<void> {
   if (!(await read($, team)).isOn) return
   const c = await config($)
   if (c === null) return
-  if (await isOldDefault($, c.name)) {
+  if (!isAnimal(c.name)) {
     await join($, { ...c, name: await freeAnimal($, []) })
     return
   }
@@ -446,7 +441,7 @@ type Table = ReturnType<Engine['ui']['resolve']>
 /** The invite for this room: the join command, with the secret this session holds. */
 async function invite($: Engine): Promise<string | null> {
   const c = await config($)
-  return c === null ? null : `/hstack team join ${c.url} ${c.secret} <their-name> ${c.room}`
+  return c === null ? null : `/hstack team join ${c.url} ${c.secret} ${c.room}`
 }
 
 /** The pane's buttons: what each does, said in a toast, since nothing else answers a click. */
@@ -465,10 +460,9 @@ async function press($: Engine, what: 'host' | 'join' | 'invite' | 'leave'): Pro
     }
     // Join: the invite a teammate sent, from the clipboard.
     const { stdout } = await $.process.run(['pbpaste'], { timeoutMs: 3000 })
-    const m = /team join\s+(https?:\/\/\S+)\s+(\S+)(?:\s+(\S+))?(?:\s+(\S+))?/.exec(stdout)
+    const m = /team join\s+(https?:\/\/\S+)\s+(\S+)((?:[ \t]+\S+){0,2})/.exec(stdout)
     if (m === null) return void $.ui.toast('Copy the invite a teammate sent you, then press join.')
-    const args = ['team', 'join', m[1], m[2], ...(m[3] !== undefined ? [m[3]] : []), ...(m[4] !== undefined ? [m[4]] : [])]
-    $.ui.toast((await teamCommand($, args.join(' '))) ?? '')
+    $.ui.toast((await teamCommand($, `team join ${m[1]} ${m[2]}${m[3] ?? ''}`)) ?? '')
   } catch (err) {
     $.ui.toast(`Team: ${err instanceof Error ? err.message : String(err)}`)
   }
@@ -482,40 +476,39 @@ export async function teamRow($: Engine, table: Table, isTerminal: boolean): Pro
       <Text dimColor>{` ${label} `}</Text>
     </Button>
   )
-  const isLive = t.isOn && t.peers.length > 0
-  // Its own box, apart from the rows above: the room and its buttons, then who is in it.
+  const others = t.isOn ? t.peers : []
+  // Its own box: this session's name and the buttons, then everyone else, a line each.
   return {
     rows: (
       <Box key="team" flexDirection="column" borderStyle="round" borderDimColor paddingX={1} marginTop={1} marginLeft={isTerminal ? 1 : 0}>
         <Box key="team-head" flexDirection="row" gap={1}>
-          <Text color={isLive ? 'success' : undefined} dimColor={!isLive}>
-            ⇄
-          </Text>
-          <Box key="team-room" flexGrow={1}>
-            <Text bold={t.isOn} dimColor={!t.isOn} wrap="truncate-end">
-              {t.isOn ? t.room : 'team'}
-            </Text>
+          <Box key="team-me" flexGrow={1}>
+            {t.isOn ? (
+              <Text bold color="claude">
+                {t.name}
+              </Text>
+            ) : (
+              <Text dimColor>team</Text>
+            )}
           </Box>
           {t.isOn ? button('team-invite', 'invite', 'invite') : button('team-host', 'host', 'host')}
           {t.isOn ? button('team-leave', 'leave', 'leave') : button('team-join', 'join', 'join')}
         </Box>
-        {t.isOn && (
-          <Box key="team-peers" flexDirection="row" paddingLeft={2}>
-            <Text wrap="truncate-end">
-              <Text dimColor>{t.name}</Text>
-              {t.peers.length > 0 ? t.peers.map(p => (
-                <Text key={p}>
-                  <Text dimColor>{'  ·  '}</Text>
-                  <Text color="success">●</Text> {p}
-                </Text>
-              )) : <Text dimColor>{'  ·  nobody else yet'}</Text>}
-            </Text>
+        {t.isOn && others.length === 0 && (
+          <Box key="team-nobody" paddingLeft={2}>
+            <Text dimColor>nobody else yet</Text>
           </Box>
         )}
+        {others.map(p => (
+          <Box key={`team-peer-${p}`} flexDirection="row" gap={1} paddingLeft={2}>
+            <Text color="success">●</Text>
+            <Text>{p}</Text>
+          </Box>
+        ))}
       </Box>
     ),
-    // The space above, the two edges, and its one or two lines.
-    count: 3 + (t.isOn ? 2 : 1),
+    // The space above, the two edges, the name's line, and one for each other (or for nobody).
+    count: 4 + (t.isOn ? Math.max(1, others.length) : 0),
   }
 }
 
