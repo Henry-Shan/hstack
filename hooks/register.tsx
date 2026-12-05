@@ -54,7 +54,7 @@ import { HOST_WORDS, pieces, short } from './context'
 import { after, answer, askUndo, byHand, dropUndo, handOver, metered, mirror, switchLive } from './live'
 import type { Asked, Policy, Size } from './live'
 import { look, registerVoice, switchVoice, voiceRows } from './speak'
-import { endTeam, registerTeam, resumeTeam, teamCommand, teamRow } from './team'
+import { endTeam, postStatus, registerTeam, resumeTeam, teamCommand, teamRow } from './team'
 
 const PANE = 'hstack'
 const TITLE = 'hstack'
@@ -1459,6 +1459,8 @@ export const register: Register = on => {
     const completed = await next(e)
     // A new reply to read, and the voice's server may have come or gone.
     if (e.agentId === undefined && (await read($, isOn))) void look($)
+    // The room hears what this session was asked and what it said.
+    if (e.agentId === undefined && !e.isAborted && (await read($, isOn))) void postStatus($, e.answer)
     // The request that was just answered is the one to show, where the card is showing requests.
     if (e.agentId === undefined && (await read($, isOn)) && (await read($, stages)).view === 'sent') void readSent($)
     // An edit Claude made to its context this turn becomes the transcript

@@ -1625,6 +1625,38 @@ test('every session is an animal — its own each time, the next free one where 
   expect((await $.command.run({ ...COMMAND, args: 'team join http://10.0.0.2:8790 s3cret-Key captain lab' })).text).toContain('Joined room lab as whale')
 })
 
+test('the team shares what each session is doing: a status as each turn ends, kept from the room — not a turn of its own — and handed to Claude once, after the next prompt', async ($, on) => {
+  const status = { id: 9, room: 'main', from: 'bob', text: '[status] asked: add the reset endpoint\nlatest: Pushed reset-api.', ts: 3 }
+  const seen = host(on, argv => (argv[0] === 'curl' ? sse(status) : PASSING))
+  const hub = relayHub(on)
+  const submitted: { text: string; context: readonly string[] }[] = []
+  on('prompt.submit', (_, e) => {
+    submitted.push({ text: e.text, context: e.context ?? [] })
+    return { text: e.text }
+  })
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__hstack__${e.name}` } }) as never)
+  await begin($, seen)
+  await $.command.run({ ...COMMAND, args: 'team join http://10.0.0.2:8790 s3cret-Key main' })
+  await seen.settle()
+  // Bob's status is background: no turn of its own, and a line beside his name.
+  expect(submitted).toEqual([])
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await texts(ui)).some(t => t.includes('add the reset endpoint'))).toBe(true)
+  await ui.unmount()
+
+  // The next prompt carries it, after what was typed; the one after does not carry it again.
+  await $.prompt.submit({ text: 'what should I do next?' } as never)
+  expect(submitted[0]?.context.join('\n')).toContain('bob was asked: add the reset endpoint')
+  expect(submitted[0]?.context.join('\n')).toContain('bob last said: Pushed reset-api.')
+  await $.prompt.submit({ text: 'and then?' } as never)
+  expect(submitted[1]?.context).toEqual([])
+
+  // As this session's turn ends, the room hears what it was asked and what it said.
+  await $.turn.complete({ turnId: 't1', answer: 'Took the email part.', durationMs: 1, isAborted: false, reason: 'answer' })
+  await seen.settle()
+  expect(hub.asked.filter(a => a.method === 'POST').at(-1)?.body).toBe(JSON.stringify({ from: 'tiger', text: '[status] asked: and then?\nlatest: Took the email part.' }))
+})
+
 test('/hstack team join with nothing saved and nothing given says how, and touches nothing', async ($, on) => {
   const seen = host(on, () => PASSING)
   const hub = relayHub(on)

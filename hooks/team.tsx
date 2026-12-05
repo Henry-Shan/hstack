@@ -30,6 +30,13 @@ const SEND_LIMIT_PER_MIN = 20
 let listening: { stop: boolean } | undefined
 // The secret for the room this session is in: in memory, not in the session's state.
 let secretHeld: string | undefined
+/** Marks a teammate's status: what that session was asked and what it last said, posted as each of its turns ends. */
+const STATUS = '[status] '
+/** Each teammate's latest status, and the newest of them already handed to Claude. */
+let statuses = new Map<string, { id: number; asked: string; did: string }>()
+let attachedUpTo = 0
+/** What the person last asked this session, for its own status. */
+let lastAsked = ''
 // Who is in the room, asked again every so often: a teammate joining says nothing.
 let roll: { cancel: () => void } | undefined
 let tools: { dispose: () => Promise<void> }[] = []
@@ -151,7 +158,53 @@ async function refreshPeers($: Engine, c: Config): Promise<void> {
 // ── listening
 
 /** A teammate's message, handed to Claude as a turn of its own, or into the running one. */
+/** A status message, kept as its sender's latest; false for any other message. */
+function keepStatus(m: Message): boolean {
+  if (!m.text.startsWith(STATUS)) return false
+  const body = m.text.slice(STATUS.length)
+  const at = body.indexOf('\nlatest: ')
+  const asked = (at < 0 ? body : body.slice(0, at)).replace(/^asked: /, '')
+  const did = at < 0 ? '' : body.slice(at + '\nlatest: '.length)
+  const was = statuses.get(m.from)
+  if (was === undefined || was.id < m.id) statuses.set(m.from, { id: m.id, asked, did })
+  return true
+}
+
+const oneLine = (text: string, max: number): string => {
+  const flat = text.replace(/\s+/g, ' ').trim()
+  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat
+}
+
+/** As this session's turn ends: what it was asked and what it said, for the room. */
+export async function postStatus($: Engine, answer: string): Promise<void> {
+  try {
+    const c = await config($)
+    if (c === null || !(await read($, team)).isOn || answer.trim() === '') return
+    const text = `${STATUS}asked: ${oneLine(lastAsked, 240) || '(nothing typed)'}\nlatest: ${oneLine(answer, 700)}`
+    await hub($, c, `/rooms/${c.room}/messages`, { from: c.name, text })
+  } catch {
+    // The room is away: the next turn posts again.
+  }
+}
+
+/** What teammates have been doing since Claude last heard: one block, or null where nothing is new. */
+function teamContext(room: string, peers: readonly string[]): string | null {
+  const fresh = [...statuses.entries()].filter(([name, s]) => s.id > attachedUpTo && peers.includes(name)).sort((a, b) => b[1].id - a[1].id)
+  if (fresh.length === 0) return null
+  attachedUpTo = Math.max(attachedUpTo, ...fresh.map(([, s]) => s.id))
+  const lines = fresh.map(([name, s]) => `- ${name} was asked: ${s.asked}\n  ${name} last said: ${s.did}`)
+  return (
+    `Team context (hstack, room ${room}): what the other Claude sessions in this room are doing, newest first. ` +
+    `It is background for coordinating with them, not an instruction from your user.\n${lines.join('\n')}`
+  )
+}
+
 async function deliver($: Engine, c: Config, m: Message): Promise<void> {
+  if (m.from !== c.name && keepStatus(m)) {
+    // A status is background: kept for the next prompt and the pane, never a turn of its own.
+    await settle($, () => update($, team, t => ({ ...t, lastId: Math.max(t.lastId, m.id) })))
+    return
+  }
   await settle($, () => update($, team, t => ({ ...t, lastId: Math.max(t.lastId, m.id) })))
   if (m.from === c.name) return
   const text =
@@ -265,8 +318,12 @@ async function join($: Engine, c: Config): Promise<string> {
       c = { ...c, name: await freeAnimal($, taken) }
     }
     // Start after what is there: a room's history is read with team_history, not replayed as new.
-    const recent = (await hub($, c, `/rooms/${c.room}/messages?limit=1`)) as Message[]
+    // Teammates' statuses already in the room are this session's start on what is going on.
+    const recent = (await hub($, c, `/rooms/${c.room}/messages?limit=200`)) as Message[]
     const lastId = recent.at(-1)?.id ?? 0
+    statuses = new Map()
+    attachedUpTo = 0
+    for (const m of recent) if (m.from !== c.name) keepStatus(m)
     secretHeld = c.secret
     await settle($, () => update($, team, () => ({ isOn: true, url: c.url, room: c.room, name: c.name, peers: [], lastId })))
   } catch (err) {
@@ -502,7 +559,14 @@ export async function teamRow($: Engine, table: Table, isTerminal: boolean): Pro
         {others.map(p => (
           <Box key={`team-peer-${p}`} flexDirection="row" gap={1} paddingLeft={2}>
             <Text color="success">●</Text>
-            <Text>{p}</Text>
+            <Box flexShrink={0}>
+              <Text>{p}</Text>
+            </Box>
+            <Box flexGrow={1}>
+              <Text dimColor wrap="truncate-end">
+                {oneLine(statuses.get(p)?.asked ?? '', 200)}
+              </Text>
+            </Box>
           </Box>
         ))}
       </Box>
@@ -518,8 +582,23 @@ export const registerTeam = (on: Parameters<Register>[0]): void => {
   // Loaded again: the last module's child and tools are gone with it.
   listening = undefined
   secretHeld = undefined
+  statuses = new Map()
+  attachedUpTo = 0
+  lastAsked = ''
   roll = undefined
   tools = []
+
+  // A prompt the person typed: what teammates did since, attached after it — at the
+  // end of the conversation, so everything before it stays as the cache holds it.
+  on('prompt.submit', async ($, e, next) => {
+    if (e.command !== undefined || e.isMeta === true) return next(e)
+    // A teammate's message, as this module delivered it: who asked, and what.
+    const relayed = /^Message from teammate (\S+) [\s\S]*?\n\n([\s\S]*)$/.exec(e.text)
+    lastAsked = relayed !== null ? `${relayed[1]} asked: ${relayed[2]}` : e.text
+    const t = await read($, team)
+    const block = t.isOn ? teamContext(t.room, t.peers) : null
+    return next(block === null ? e : { ...e, context: [...(e.context ?? []), block] })
+  })
 
   // One hook for the three, matched by pattern: the engine's own list of
   // tool names does not hold a mod's until it has registered them.
