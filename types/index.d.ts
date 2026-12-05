@@ -286,8 +286,17 @@ export type HstackVoice = {
   preview: string
   /** Whose reading it is: a block's id (`session:hash`) when hstack started it. */
   id: string
-  /** Where the person stopped, so Read carries on from there. */
-  stoppedAt?: { id: string; para: number }
+}
+
+/**
+ * What this session last handed the voice: the reply's id and its pieces, and
+ * the paragraph it was paused on, so play carries on there — whatever has
+ * been said since.
+ */
+export type HstackTrack = {
+  id: string
+  pieces: string[]
+  pausedAt?: number
 }
 
 /** A sleep armed for when this session's turn ends. */
@@ -328,6 +337,8 @@ declare module 'claude-code' {
       sleep: Shaped<HstackSleep>
       /** This session's id, kept for drawing, where asking the engine is not allowed. */
       sessionId: string
+      /** What was last read here, and where it was paused. */
+      track: Shaped<HstackTrack | null>
     }
   }
 }

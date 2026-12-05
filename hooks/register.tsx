@@ -1718,7 +1718,7 @@ export const register: Register = on => {
     const cardRows = isWide ? Math.max(12, e.props.scroll.bodyRows - 3) : 0
 
     // Started now and waited for later, so the voice's rows add no wait of their own to the drawing.
-    const voicing = voiceRows($, table, isTerminal)
+    const voicing = voiceRows($, table, isTerminal, e.props.bodyColumns)
     const r = await read($, run)
     const paused = await read($, isPaused)
     const claudes = await read($, live)

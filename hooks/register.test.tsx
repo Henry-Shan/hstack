@@ -1345,37 +1345,39 @@ test('a reply is cut where a person would point: paragraphs, headings, each item
   expect(units('1. first\n   still first\n2. second').map(u => u.text)).toEqual(['1. first\n   still first', '2. second'])
 })
 
-test('with a voice server here, Read reads the last reply, says where it is, stops, and carries on from there', async ($, on) => {
+test('with a voice server here, one player row: play reads the last reply, pause keeps the place, play carries on there — even after a newer reply', async ($, on) => {
   const seen = host(on, () => PASSING)
   const voice = voiceServer(on)
-  on('session.messages', () => ({ value: [{ role: 'user' as const, text: 'go', toolUses: [] }, { role: 'assistant' as const, text: REPLY, toolUses: [] }] }))
+  const said = [{ role: 'user' as const, text: 'go', toolUses: [] }, { role: 'assistant' as const, text: REPLY, toolUses: [] }]
+  on('session.messages', () => ({ value: [...said] }))
   await begin($, seen)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  const line = async (key: string) => ((await ui.find({ key }))?.text ?? '').replace(/\s+/g, ' ').trim()
-  expect(await line('voice-read')).toBe('▶ Read the last reply · or click a paragraph')
-  expect(await line('voice-rate')).toBe('1.25×')
+  const label = async (key: string) => ((await ui.find({ key }))?.text ?? '').trim()
+  // Shapes, not words: back, play, on, the speed; no session id, no hotkey letters.
+  expect([await label('voice-back'), await label('voice-play'), await label('voice-next'), await label('voice-rate')]).toEqual(['◁', '▶', '▷', '1.25×'])
+  expect((await texts(ui)).some(t => /e39726ce|s1\b|Read|Stop|¶/.test(t))).toBe(false)
 
-  await ui.press({ key: 'voice-read' })
+  await ui.press({ key: 'voice-play' })
   const spoke = voice.asked.find(a => a.path === '/speak')
   expect(spoke?.query).toEqual({ split: 'json', id: idOf('s1', REPLY), start: '0' })
   expect(JSON.parse(spoke?.body ?? '{}').paras).toEqual(units(REPLY).map(u => u.text))
-  expect(await line('voice-read')).toBe('■ Stop ¶ 1/6 ## Done')
-  // Next and back while it reads, and none while it does not.
+  expect(await label('voice-play')).toBe('‖')
   await ui.press({ key: 'voice-next' })
   expect(voice.asked.filter(a => a.path === '/speak').at(-1)?.query.start).toBe('1')
 
-  // Stopped, it says where, and Read carries on from there.
-  await ui.press({ key: 'voice-read' })
-  expect(voice.asked.some(a => a.path === '/stop')).toBe(true)
-  expect(await line('voice-read')).toBe('▶ Read stopped at ¶ 2 · press to carry on')
-  expect(await ui.find({ key: 'voice-next' })).toBeUndefined()
-  await ui.press({ key: 'voice-read' })
-  expect(voice.asked.filter(a => a.path === '/speak').at(-1)?.query.start).toBe('1')
+  // Pause, then a newer reply arrives: play carries on with what was paused, where it was paused.
+  await ui.press({ key: 'voice-play' })
+  expect(voice.asked.at(-1)?.path).toBe('/stop')
+  expect(await label('voice-play')).toBe('▶')
+  said.push({ role: 'user' as const, text: 'more', toolUses: [] }, { role: 'assistant' as const, text: 'A newer reply.', toolUses: [] })
+  await ui.press({ key: 'voice-play' })
+  const resumed = voice.asked.filter(a => a.path === '/speak').at(-1)
+  expect(resumed?.query).toEqual({ split: 'json', id: idOf('s1', REPLY), start: '1' })
 
   // The speed steps through its list, one press each.
   await ui.press({ key: 'voice-rate' })
   expect(voice.asked.filter(a => a.path === '/rate').at(-1)?.query.value).toBe('1.5')
-  expect(await line('voice-rate')).toBe('1.5×')
+  expect(await label('voice-rate')).toBe('1.5×')
 })
 
 test('a paragraph of a reply in the conversation, clicked, is read from there; with no voice server the conversation is drawn as ever', async ($, on) => {
@@ -1386,13 +1388,13 @@ test('a paragraph of a reply in the conversation, clicked, is read from there; w
   const ui = await $.ui.mount(message)
   const id = idOf('s1', REPLY)
   // Each paragraph keeps its own drawing; its button floats over it.
-  expect((await ui.find({ key: `read-${id}-1` }))?.text.trim()).toBe('▶ read from here')
+  expect((await ui.find({ key: `read-${id}-1` }))?.text.trim()).toBe('▶')
   expect((await ui.findAll({ type: 'Markdown' } as never)).map((m: { props?: { text?: string } }) => m.props?.text)).toEqual(units(REPLY).map(u => u.text))
   await ui.press({ key: `read-${id}-4` })
   expect(voice.asked.at(-1)?.query).toEqual({ split: 'json', id, start: '4' })
   // The paragraph being read keeps its button showing, as a stop; the drawing is not refused for it.
   await ui.redraw()
-  expect((await ui.find({ key: `read-${id}-4` }))?.text.trim()).toBe('■ stop')
+  expect((await ui.find({ key: `read-${id}-4` }))?.text.trim()).toBe('‖')
   expect(await ui.keepsBeneath()).toBe(false)
   await ui.press({ key: `read-${id}-4` })
   expect(voice.asked.at(-1)?.path).toBe('/stop')
@@ -1409,7 +1411,7 @@ test('with no voice server answering, there is no Read row and the conversation 
   voiceServer(on, { isUp: false })
   await begin($, seen)
   const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await pane.find({ key: 'voice-read' })).toBeUndefined()
+  expect(await pane.find({ key: 'voice-play' })).toBeUndefined()
   const ui = await $.ui.mount({ plugin: 'hstack', component: 'AssistantMessage', props: { text: REPLY, isFirstOfReply: true }, surface: 'terminal' })
   expect(await ui.keepsBeneath()).toBe(true)
 })
@@ -1423,22 +1425,15 @@ test('before /hstack, nothing of the voice: no row, no clickable paragraphs, no 
   expect(voice.asked).toEqual([])
 })
 
-test('Sleep shows the session id, copies it when pressed, and runs cc-sleep for this session where it is installed', async ($, on) => {
+test('the moon runs cc-sleep for this session where it is installed, and is the only control where no voice answers', async ($, on) => {
   const seen = host(on, () => PASSING)
   voiceServer(on, { isUp: false })
   // Found on PATH, as the person's own is.
   seen.answers.sleep = '/Users/someone/.local/bin/cc-sleep\n'
-  const copied: string[] = []
-  on('ui.copy', (_, e) => {
-    copied.push(e.text)
-    return { value: { isCopied: true as const } }
-  })
   await begin($, seen)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(((await ui.find({ key: 'sleep-arm' }))?.text ?? '').replace(/\s+/g, ' ').trim()).toBe('☾ Sleep')
-  expect((await ui.find({ key: 'sleep-id' }))?.text.trim()).toBe('s1')
-  await ui.press({ key: 'sleep-id' })
-  expect(copied).toEqual(['s1'])
+  expect((await ui.find({ key: 'sleep-arm' }))?.text.trim()).toBe('☾')
+  expect(await ui.find({ key: 'voice-play' })).toBeUndefined()
   await ui.press({ key: 'sleep-arm' })
   expect(seen.spawned.at(-1)?.argv).toEqual(['/Users/someone/.local/bin/cc-sleep', 's1'])
 })

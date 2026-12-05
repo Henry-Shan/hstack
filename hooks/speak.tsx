@@ -13,7 +13,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
-import type { HstackSleep, HstackVoice } from '../types'
+import type { HstackSleep, HstackTrack, HstackVoice } from '../types'
 
 type Engine = EngineInterface
 
@@ -42,12 +42,11 @@ const sleep = atom({ plugin: 'hstack', key: 'sleep' } as const, NO_SLEEP, {
 // The session's id, kept when hstack is switched on: asking the engine for it
 // while drawing is a write, and drawing may not write.
 const sessionId = atom({ plugin: 'hstack', key: 'sessionId' } as const, '')
+const track = atom({ plugin: 'hstack', key: 'track' } as const, null as HstackTrack | null, { shape: 'track-1' })
 
 // The module's own: a running poll, and the child that holds the machine awake.
 let polling = false
 let sleeper: { return?: () => unknown } | undefined
-// What was last handed to the server from here, for ‹ and ›.
-let reading: { id: string; pieces: readonly string[] } | undefined
 
 // ── paragraphs
 
@@ -168,7 +167,6 @@ async function call($: Engine, path: string, body = ''): Promise<HstackVoice | n
       rate: typeof s.rate === 'number' ? s.rate : 1,
       preview: typeof s.preview === 'string' ? s.preview : '',
       id: typeof s.id === 'string' ? s.id : '',
-      ...(prior.stoppedAt !== undefined ? { stoppedAt: prior.stoppedAt } : {}),
     }
     if (JSON.stringify(prior) !== JSON.stringify(seen)) await keep($, seen)
     return seen
@@ -217,22 +215,17 @@ function poll($: Engine): void {
 }
 
 async function speakFrom($: Engine, id: string, pieces: readonly string[], start: number): Promise<void> {
-  reading = { id, pieces }
-  await settle($, () => update($, voice, v => ({ ...v, stoppedAt: undefined })))
-  await call($, `/speak?split=json&id=${encodeURIComponent(id)}&start=${start}`, JSON.stringify({ paras: pieces }))
+  const held = [...pieces]
+  await settle($, () => update($, track, () => ({ id, pieces: held })))
+  await call($, `/speak?split=json&id=${encodeURIComponent(id)}&start=${start}`, JSON.stringify({ paras: held }))
   poll($)
 }
 
-async function stop($: Engine): Promise<void> {
+/** Pause: the server stops, and the paragraph it was on is kept for play. */
+async function pause($: Engine): Promise<void> {
   const v = await read($, voice)
   await call($, '/stop')
-  if (v.id !== '')
-    await settle($, () =>
-      update($, voice, now => ({
-        ...now,
-        stoppedAt: { id: v.id, para: v.para },
-      })),
-    )
+  await settle($, () => update($, track, t => (t !== null && t.id === v.id ? { ...t, pausedAt: Math.min(v.para, t.pieces.length - 1) } : t)))
 }
 
 /** Claude's last reply in this session: its text, or '' where there is none. */
@@ -252,30 +245,29 @@ async function lastReply($: Engine): Promise<string> {
   return ''
 }
 
-/** Read: stop if it is reading here, carry on where it stopped, or start the last reply. */
+/** Play or pause: pause what reads here; play what was paused, wherever the conversation has got to; else the last reply, from its top. */
 async function toggle($: Engine): Promise<void> {
-  const v = await read($, voice)
-  const session = await $.session.id()
-  if (v.state === 'speaking' && v.id.startsWith(session.slice(0, 8))) return stop($)
+  const [v, t, session] = await Promise.all([read($, voice), read($, track), read($, sessionId)])
+  if (v.state === 'speaking' && v.id.startsWith(session.slice(0, 8))) return pause($)
+  if (t !== null && t.pausedAt !== undefined) return speakFrom($, t.id, t.pieces, t.pausedAt)
   const text = await lastReply($)
   if (text === '') {
     $.ui.toast('no reply to read yet')
     return
   }
-  const id = idOf(session, text)
-  const pieces = units(text).map(u => u.text)
-  // Carry on at the paragraph it was stopped on, the last one too; a new reply starts at its top.
-  const from = v.stoppedAt?.id === id ? Math.min(v.stoppedAt.para, pieces.length - 1) : 0
-  await speakFrom($, id, pieces, from)
+  await speakFrom($, idOf(session, text), units(text).map(u => u.text), 0)
 }
 
+/** Back or on a paragraph, playing; from where it reads, or from where it was paused. */
 async function step($: Engine, by: number): Promise<void> {
-  const v = await read($, voice)
-  if (reading === undefined || reading.id !== v.id) return
+  const [v, t] = await Promise.all([read($, voice), read($, track)])
+  if (t === null) return
+  const from = v.state === 'speaking' && v.id === t.id ? v.para : t.pausedAt
+  if (from === undefined) return
   // Past what has nothing to say (a rule, a bare table edge), as the server would.
-  let to = v.para + by
-  while (to > 0 && to < reading.pieces.length - 1 && !/\w/.test(reading.pieces[to] ?? '')) to += by
-  await speakFrom($, reading.id, reading.pieces, Math.min(Math.max(to, 0), reading.pieces.length - 1))
+  let to = from + by
+  while (to > 0 && to < t.pieces.length - 1 && !/\w/.test(t.pieces[to] ?? '')) to += by
+  await speakFrom($, t.id, t.pieces, Math.min(Math.max(to, 0), t.pieces.length - 1))
 }
 
 async function faster($: Engine): Promise<void> {
@@ -363,100 +355,69 @@ export async function switchVoice($: Engine, on: boolean): Promise<void> {
 type Table = ReturnType<Engine['ui']['resolve']>
 
 /**
- * The two rows under the stages, in the stages' own form: a mark, a word that
- * is a button, what it is doing, and its controls at the right. Null where
- * neither has anything to offer here.
+ * One row under the stages, a player's: back, play or pause, on, how far it
+ * is through the reply, the speed, and the moon that sleeps the machine when
+ * the turn ends. No words: each control is its shape. Null where neither the
+ * voice nor the sleep is here.
  */
-export async function voiceRows($: Engine, table: Table, isTerminal: boolean): Promise<{ rows: RenderChildren; count: number } | null> {
-  // One wait for all four: drawing that waits longer is drawing that other
-  // writes run into.
-  const [isShown, v, s, session] = await Promise.all([read($, isVoiceOn), read($, voice), read($, sleep), read($, sessionId)])
-  if (!isShown) return null
+export async function voiceRows($: Engine, table: Table, isTerminal: boolean, across: number): Promise<{ rows: RenderChildren; count: number } | null> {
+  // One wait for all: drawing that waits longer is drawing that other writes run into.
+  const [isShown, v, s, session, t] = await Promise.all([read($, isVoiceOn), read($, voice), read($, sleep), read($, sessionId), read($, track)])
+  if (!isShown || (!v.isUp && s.command === undefined)) return null
   const { Box, Button, Text } = table
-  const isHere = v.state === 'speaking' && v.id.startsWith(session.slice(0, 8))
-  const rows: RenderChildren[] = []
-
-  if (v.isUp) {
-    const detail = isHere
-      ? `¶ ${v.para + 1}/${v.total}  ${v.preview}`
-      : v.state === 'speaking'
-        ? 'reading in another session'
-        : v.stoppedAt !== undefined
-          ? `stopped at ¶ ${v.stoppedAt.para + 1} · press to carry on`
-          : 'the last reply · or click a paragraph'
-    rows.push(
-      <Box key="voice" flexDirection="row" gap={1}>
-        <Box flexGrow={1}>
-          <Button key="voice-read" hotkey="r" plain onPress={() => toggle($)}>
-            <Text color={isHere ? 'success' : undefined}>{isHere ? '■' : '▶'}</Text>
-            <Text bold={isHere}>{` ${(isHere ? 'Stop' : 'Read').padEnd(8)}`}</Text>
-            <Text dimColor={!isHere} wrap="truncate-end">
-              {detail}
-            </Text>
-          </Button>
-        </Box>
-        {isHere && (
-          <Box flexShrink={0} flexDirection="row" gap={1}>
-            <Button key="voice-back" plain dimColor onPress={() => step($, -1)}>
-              ‹
-            </Button>
-            <Button key="voice-next" plain dimColor onPress={() => step($, 1)}>
-              ›
-            </Button>
-          </Box>
-        )}
-        <Box flexShrink={0}>
-          <Button key="voice-rate" hotkey="s" plain dimColor={Math.abs(v.rate - 1) < 0.01} onPress={() => faster($)}>
-            {`${v.rate}×`}
-          </Button>
-        </Box>
-      </Box>,
-    )
-  }
-
-  if (s.command !== undefined) {
-    const since = s.at !== undefined ? new Date(s.at).toTimeString().slice(0, 5) : ''
-    rows.push(
-      <Box key="sleep" flexDirection="row" gap={1} paddingLeft={isTerminal ? 3 : 0}>
-        <Box flexShrink={0}>
-          <Button key="sleep-arm" plain onPress={() => arm($)}>
-            <Text color={s.isArmed ? 'warning' : undefined} dimColor={!s.isArmed}>
-              ☾
-            </Text>
-            <Text bold={s.isArmed} dimColor={!s.isArmed}>{` ${'Sleep'.padEnd(8)}`}</Text>
-          </Button>
-        </Box>
-        <Box flexGrow={1}>
-          {s.isArmed ? (
-            <Text color="warning" wrap="truncate-end">
-              {`armed ${since} · sleeps when this turn ends · press to call off`}
-            </Text>
-          ) : (
-            <Button key="sleep-id" plain dimColor onPress={press => copyId($, session, press.surface)}>
-              <Text dimColor wrap="truncate-end">
-                {session}
-              </Text>
-            </Button>
-          )}
-        </Box>
-      </Box>,
-    )
-  }
-
-  if (rows.length === 0) return null
+  const isPlaying = v.state === 'speaking' && v.id.startsWith(session.slice(0, 8))
+  const total = isPlaying ? v.total : (t?.pieces.length ?? 0)
+  const at = isPlaying ? v.para : t?.pausedAt
+  const canStep = at !== undefined && total > 0
+  const rate = `${v.rate}×`
+  // The first button's own space puts its shape under the stages' dots.
+  const indent = isTerminal ? 2 : 0
+  // What the bar leaves room for: three buttons, the speed, the moon, and a space between each.
+  const fixed = indent + 3 + 3 + 3 + rate.length + (s.command !== undefined ? 3 : 0) + 5
+  const width = Math.max(6, Math.min(across, 240) - fixed)
+  const filled = canStep ? Math.max(1, Math.round(((at + 1) / total) * width)) : 0
+  const moon =
+    s.command !== undefined ? (
+      <Button key="sleep-arm" plain onPress={() => arm($)}>
+        <Text color={s.isArmed ? 'warning' : undefined} dimColor={!s.isArmed} bold={s.isArmed}>
+          {' ☾ '}
+        </Text>
+      </Button>
+    ) : null
   return {
     rows: (
-      <Box flexDirection="column" marginTop={isTerminal ? 1 : 0}>
-        {rows}
+      <Box key="voice" flexDirection="row" gap={1} paddingLeft={indent} marginTop={isTerminal ? 1 : 0}>
+        {v.isUp ? (
+          <Box flexDirection="row" gap={1} flexGrow={1}>
+            <Button key="voice-back" plain onPress={() => step($, -1)}>
+              <Text dimColor={!canStep}>{' ◁ '}</Text>
+            </Button>
+            <Button key="voice-play" plain onPress={() => toggle($)}>
+              <Text color={isPlaying ? 'claude' : undefined} bold>
+                {isPlaying ? ' ‖ ' : ' ▶ '}
+              </Text>
+            </Button>
+            <Button key="voice-next" plain onPress={() => step($, 1)}>
+              <Text dimColor={!canStep}>{' ▷ '}</Text>
+            </Button>
+            <Box flexGrow={1}>
+              <Text color={isPlaying ? 'claude' : undefined} dimColor={!isPlaying}>
+                {'━'.repeat(filled)}
+              </Text>
+              <Text dimColor>{'─'.repeat(width - filled)}</Text>
+            </Box>
+            <Button key="voice-rate" plain onPress={() => faster($)}>
+              <Text dimColor={Math.abs(v.rate - 1) < 0.01}>{rate}</Text>
+            </Button>
+          </Box>
+        ) : (
+          <Box flexGrow={1} />
+        )}
+        {moon}
       </Box>
     ),
-    count: rows.length + (isTerminal ? 1 : 0),
+    count: isTerminal ? 2 : 1,
   }
-}
-
-async function copyId($: Engine, session: string, surface: Parameters<Engine['ui']['copy']>[0]['surface']): Promise<void> {
-  await $.ui.copy({ text: session, surface })
-  $.ui.toast('session id copied')
 }
 
 // ── the conversation: each paragraph of a reply, pressable
@@ -465,7 +426,6 @@ export const registerVoice = (on: Parameters<Register>[0]): void => {
   // Loaded again (a reload, a new session in the same process): nothing of the last one carries over.
   polling = false
   sleeper = undefined
-  reading = undefined
   on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) => {
     // Only where hstack is on, a server answers, and the text is the reply's own.
     if (e.surface !== 'terminal' || e.props.isSummary === true) return next(e)
@@ -505,8 +465,8 @@ export const registerVoice = (on: Parameters<Register>[0]): void => {
                   <Markdown text={p.text} />
                 </Box>
                 <Box position="absolute" top={i === 0 || p.gap ? -1 : 0} right={0} {...(isLit ? {} : { display: 'none' as const, hover: { scope, display: 'flex' as const } })}>
-                  <Button key={`read-${id}-${i}`} plain onPress={() => (isLit ? stop($) : speakFrom($, id, texts, i))}>
-                    <Text color="claude">{isLit ? ' ■ stop ' : ' ▶ read from here '}</Text>
+                  <Button key={`read-${id}-${i}`} plain onPress={() => (isLit ? pause($) : speakFrom($, id, texts, i))}>
+                    <Text color="claude">{isLit ? ' ‖ ' : ' ▶ '}</Text>
                   </Button>
                 </Box>
               </Box>
