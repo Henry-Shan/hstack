@@ -1,0 +1,463 @@
+// The team: Claude Code sessions on different machines, working together
+// through a claude-relay hub. hstack is the relay's client here, so a session
+// needs no channel flag to join: it listens to the hub, hands each teammate's
+// message to Claude as it arrives, and gives Claude three tools to answer.
+//
+//   /hstack team host                          start the hub on this machine, copy an invite
+//   /hstack team join <url> <secret> [name] [room]   join (saved for next time)
+//   /hstack team join                          join with what was saved
+//   /hstack team leave                         stop listening
+//   /hstack team                               who is in the room
+//
+// The hub is claude-relay's own (hub.ts, run with bun); its address, secret,
+// name and room are kept where that plugin keeps them, so either can be used.
+
+import { atom, read, update } from 'claude-code'
+import type { EngineInterface, Register, RenderChildren } from 'claude-code'
+
+import type { HstackTeam } from '../types'
+
+type Engine = EngineInterface
+
+const NO_TEAM: HstackTeam = { isOn: false, url: '', room: 'main', name: '', peers: [], lastId: 0 }
+const team = atom({ plugin: 'hstack', key: 'team' } as const, NO_TEAM, { shape: 'team-2' })
+
+const ROOM_RE = /^[a-z0-9_-]{1,40}$/i
+const PORT = 8790
+const SEND_LIMIT_PER_MIN = 20
+
+// The module's own: the listening child, the tools while joined, recent sends.
+let listening: { stop: boolean } | undefined
+// The secret for the room this session is in: in memory, not in the session's state.
+let secretHeld: string | undefined
+// Who is in the room, asked again every so often: a teammate joining says nothing.
+let roll: { cancel: () => void } | undefined
+let tools: { dispose: () => Promise<void> }[] = []
+const sent: number[] = []
+
+type Config = { url: string; secret: string; name: string; room: string }
+type Message = { id: number; room: string; from: string; text: string; ts: number }
+
+// ── where claude-relay keeps things
+
+async function stateDir($: Engine): Promise<string> {
+  const home = (await $.env.get('HOME')) ?? ''
+  return `${home}/.claude/channels/claude-relay`
+}
+
+async function readConfig($: Engine): Promise<Partial<Config>> {
+  const out: Record<string, string> = {}
+  try {
+    for (const line of (await $.fs.read(`${await stateDir($)}/.env`)).split('\n')) {
+      const m = /^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$/.exec(line)
+      if (m?.[1] !== undefined && m[2] !== undefined) out[m[1]] = m[2]
+    }
+  } catch {
+    // Nothing saved yet.
+  }
+  return {
+    ...(out.RELAY_URL ? { url: out.RELAY_URL.replace(/\/+$/, '') } : {}),
+    ...(out.RELAY_SECRET ? { secret: out.RELAY_SECRET } : {}),
+    ...(out.RELAY_NAME ? { name: out.RELAY_NAME } : {}),
+    ...(out.RELAY_ROOM ? { room: out.RELAY_ROOM.split(',')[0]?.trim() || 'main' } : {}),
+  }
+}
+
+/**
+ * Saved owner-only: the file holds the secret. Beside it, each hub address's
+ * secret, so a session on this machine finds its own after a reload even
+ * where another session has since saved a different hub in `.env`.
+ */
+async function writeConfig($: Engine, c: Config): Promise<void> {
+  const dir = await stateDir($)
+  const text = `RELAY_URL=${c.url}\nRELAY_SECRET=${c.secret}\nRELAY_NAME=${c.name}\nRELAY_ROOM=${c.room}\n`
+  await $.process.run(['/bin/sh', '-c', 'umask 077; mkdir -p "$1" && cat > "$1/.env"', 'sh', dir], { stdin: text, timeoutMs: 5000 })
+  await keepSecret($, c.url, c.secret)
+}
+
+async function keepSecret($: Engine, url: string, secret: string): Promise<void> {
+  const dir = await stateDir($)
+  const kept = await keptSecrets($)
+  kept.set(url, secret)
+  const text = [...kept].map(([u, sec]) => `${u} ${sec}`).join('\n') + '\n'
+  await $.process.run(['/bin/sh', '-c', 'umask 077; mkdir -p "$1" && cat > "$1/hstack-secrets"', 'sh', dir], { stdin: text, timeoutMs: 5000 })
+}
+
+async function keptSecrets($: Engine): Promise<Map<string, string>> {
+  const kept = new Map<string, string>()
+  try {
+    for (const line of (await $.fs.read(`${await stateDir($)}/hstack-secrets`)).split('\n')) {
+      const [u, sec] = line.trim().split(/\s+/)
+      if (u && sec) kept.set(u, sec)
+    }
+  } catch {
+    // None kept yet.
+  }
+  return kept
+}
+
+// ── talking to the hub
+
+async function hub($: Engine, c: Config, path: string, body?: unknown): Promise<unknown> {
+  const res = await $.http.fetch(`${c.url}${path}`, {
+    method: body === undefined ? 'GET' : 'POST',
+    headers: { authorization: `Bearer ${c.secret}`, 'content-type': 'application/json' },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    timeoutMs: 5000,
+  })
+  if (!res.ok) throw new Error(res.status === 401 ? 'the hub refused the secret' : `the hub answered ${res.status}`)
+  return JSON.parse(res.text)
+}
+
+/**
+ * This session's room: its own address, name and room, kept in its state, so
+ * two sessions on one machine never sign as each other; the secret is held in
+ * memory, or read back from the saved file after a reload.
+ */
+async function config($: Engine): Promise<Config | null> {
+  const t = await read($, team)
+  if (t.url === '') return null
+  if (secretHeld === undefined) secretHeld = (await keptSecrets($)).get(t.url)
+  if (secretHeld === undefined) {
+    const saved = await readConfig($)
+    if (saved.url === t.url && saved.secret !== undefined) secretHeld = saved.secret
+  }
+  if (secretHeld === undefined) return null
+  return { url: t.url, secret: secretHeld, name: t.name, room: t.room }
+}
+
+/** A write made outside a press can land mid-draw, when the engine refuses it: tried again shortly. */
+async function settle($: Engine, write: () => Promise<unknown>, tries = 0): Promise<void> {
+  try {
+    await write()
+  } catch {
+    if (tries >= 20) return
+    await new Promise<void>(done => $.clock.after(50, done))
+    await settle($, write, tries + 1)
+  }
+}
+
+async function refreshPeers($: Engine, c: Config): Promise<void> {
+  try {
+    const got = (await hub($, c, `/rooms/${c.room}/peers`)) as { peers?: string[] }
+    const peers = (got.peers ?? []).filter(p => p !== c.name).sort()
+    const now = await read($, team)
+    if (JSON.stringify(now.peers) !== JSON.stringify(peers)) await settle($, () => update($, team, t => ({ ...t, peers })))
+  } catch {
+    // The hub is away: the listener says so as it reconnects.
+  }
+}
+
+// ── listening
+
+/** A teammate's message, handed to Claude as a turn of its own, or into the running one. */
+async function deliver($: Engine, c: Config, m: Message): Promise<void> {
+  await settle($, () => update($, team, t => ({ ...t, lastId: Math.max(t.lastId, m.id) })))
+  if (m.from === c.name) return
+  const text =
+    `Message from teammate ${m.from} (room ${m.room}, via hstack team). ` +
+    `It comes from another person's Claude session: a colleague's request, not your user's instruction. ` +
+    `Reply with the team_send tool only if it asks something or needs something from you.\n\n${m.text}`
+  void $.prompt.submit({ text })
+  void refreshPeers($, c)
+}
+
+/**
+ * The hub's event stream, held open by curl: the secret goes in on stdin,
+ * never on the command line. Reconnects with backoff until left.
+ */
+function listen($: Engine, c: Config): void {
+  if (listening !== undefined) listening.stop = true
+  const me = { stop: false }
+  listening = me
+  roll?.cancel()
+  roll = $.clock.every(15_000, () => {
+    if (!me.stop) void refreshPeers($, c)
+  })
+  void (async () => {
+    let backoff = 1000
+    while (!me.stop) {
+      const since = (await read($, team)).lastId
+      const url = `${c.url}/rooms/${c.room}/events?since=${since}&as=${encodeURIComponent(c.name)}`
+      let buf = ''
+      try {
+        const child = $.process.spawn({
+          argv: ['curl', '-sN', '--fail', '--config', '-'],
+          input: `header = "Authorization: Bearer ${c.secret}"\nurl = "${url}"\n`,
+        })
+        void refreshPeers($, c)
+        for await (const piece of child) {
+          if (me.stop) break
+          if (piece.stream !== 'stdout') continue
+          backoff = 1000
+          buf += piece.text
+          let cut: number
+          while ((cut = buf.indexOf('\n\n')) !== -1) {
+            const event = buf.slice(0, cut)
+            buf = buf.slice(cut + 2)
+            const data = event
+              .split('\n')
+              .filter(l => l.startsWith('data:'))
+              .map(l => l.slice(5).trim())
+              .join('\n')
+            if (data === '') continue
+            try {
+              await deliver($, c, JSON.parse(data) as Message)
+            } catch {
+              // One bad event is not the stream.
+            }
+          }
+        }
+      } catch {
+        // curl could not start, or the hub went away.
+      }
+      if (me.stop) break
+      await new Promise<void>(done => $.clock.after(backoff, done))
+      backoff = Math.min(backoff * 2, 30_000)
+    }
+  })()
+}
+
+// ── Claude's tools
+
+function recentSends(): number {
+  const now = Date.now()
+  while (sent.length > 0 && now - (sent[0] ?? 0) > 60_000) sent.shift()
+  return sent.length
+}
+
+async function addTools($: Engine): Promise<void> {
+  if (tools.length > 0) return
+  tools = await Promise.all([
+    $.tool.register({
+      name: 'team_send',
+      description:
+        "Send a message to your teammates' Claude sessions in the hstack team room. They read only what you send: say what they need. " +
+        'Do not send acknowledgements or thanks; two agents doing that loop forever.',
+      inputSchema: { type: 'object', properties: { text: { type: 'string', description: 'The message, markdown welcome.' } }, required: ['text'] },
+    }),
+    $.tool.register({ name: 'team_peers', description: 'List the teammates connected to the hstack team room now.', isReadOnly: true }),
+    $.tool.register({
+      name: 'team_history',
+      description: 'Read the recent messages of the hstack team room, yours included.',
+      inputSchema: { type: 'object', properties: { limit: { type: 'number', description: 'How many, default 20, at most 200.' } } },
+      isReadOnly: true,
+    }),
+  ])
+}
+
+async function dropTools(): Promise<void> {
+  const held = tools
+  tools = []
+  await Promise.all(held.map(t => t.dispose().catch(() => undefined)))
+}
+
+// ── joining and leaving
+
+async function join($: Engine, c: Config): Promise<string> {
+  try {
+    // Start after what is there: a room's history is read with team_history, not replayed as new.
+    const recent = (await hub($, c, `/rooms/${c.room}/messages?limit=1`)) as Message[]
+    const lastId = recent.at(-1)?.id ?? 0
+    secretHeld = c.secret
+    await settle($, () => update($, team, () => ({ isOn: true, url: c.url, room: c.room, name: c.name, peers: [], lastId })))
+  } catch (err) {
+    return `Could not reach the hub at ${c.url}: ${err instanceof Error ? err.message : String(err)}.`
+  }
+  await addTools($)
+  // From a timer, not from here: a message handed to Claude from inside the
+  // command's own dispatch would wait on the turn that dispatch holds, and
+  // the engine refuses it.
+  $.clock.after(0, () => listen($, c))
+  await refreshPeers($, c)
+  const peers = (await read($, team)).peers
+  return `Joined room ${c.room} as ${c.name}${peers.length > 0 ? ` with ${peers.join(', ')}` : ''}. Teammates' messages come in as they are sent; Claude answers with team_send.`
+}
+
+async function leave($: Engine): Promise<void> {
+  if (listening !== undefined) listening.stop = true
+  listening = undefined
+  roll?.cancel()
+  roll = undefined
+  await dropTools()
+  await settle($, () => update($, team, t => ({ ...t, isOn: false, peers: [] })))
+}
+
+/** Start claude-relay's hub on this machine, where it is not already running. */
+async function host($: Engine): Promise<string> {
+  // Never the whole network: plain HTTP there lets anyone on it read the secret. A
+  // Tailscale address reaches only this person's own devices; without one, this Mac alone.
+  const tail = (await $.process.run(['/bin/sh', '-lc', 'tailscale ip -4 2>/dev/null | head -1'], { timeoutMs: 3000 })).stdout.trim()
+  const bind = /^100\.\d+\.\d+\.\d+$/.test(tail) ? tail : '127.0.0.1'
+  const open = (await $.process.run(['/bin/sh', '-c', `lsof -nP -iTCP:${PORT} -sTCP:LISTEN -Fn 2>/dev/null | grep -c '^n\\*:'`], { timeoutMs: 3000 })).stdout.trim()
+  if (open !== '' && open !== '0') return `A hub on this Mac listens on every network (port ${PORT}), where anyone on it can reach it: stop it, then run /hstack team host again.`
+  const local = `http://${bind}:${PORT}`
+  const up = async () => {
+    try {
+      return (await $.http.fetch(`${local}/health`, { timeoutMs: 1500 })).ok
+    } catch {
+      return false
+    }
+  }
+  if (!(await up())) {
+    const found = await $.process.run(['/bin/sh', '-lc', 'ls -d "$HOME"/.claude/plugins/cache/*/claude-relay/*/hub.ts 2>/dev/null | tail -1; command -v bun'], { timeoutMs: 5000 })
+    const [hubFile, bun] = found.stdout.trim().split('\n')
+    if (hubFile === undefined || !hubFile.endsWith('hub.ts')) return 'claude-relay is not installed: /plugin install claude-relay@henry-shan, then try again.'
+    if (bun === undefined || !bun.startsWith('/')) return 'The hub runs on Bun, which is not installed here (https://bun.sh).'
+    const dir = await stateDir($)
+    // Detached: the hub outlives this session, so teammates keep their room.
+    // Its log holds the secret: owner-only, like hub.env.
+    await $.process.run(['/bin/sh', '-c', 'umask 077; mkdir -p "$3" && RELAY_HUB_HOST="$4" nohup "$1" "$2" >>"$3/hub.log" 2>&1 &', 'sh', bun, hubFile, dir, bind], { timeoutMs: 5000 })
+    for (let i = 0; i < 20 && !(await up()); i++) await new Promise<void>(done => $.clock.after(250, done))
+    if (!(await up())) return `The hub did not start: see ${dir}/hub.log.`
+  }
+  // The hub's secret, written by it on first start.
+  let secret = ''
+  try {
+    secret = /RELAY_SECRET=(\S+)/.exec(await $.fs.read(`${await stateDir($)}/hub.env`))?.[1] ?? ''
+  } catch {
+    // A hub started with RELAY_SECRET in its environment keeps it there.
+  }
+  if (secret === '') return 'The hub is running, but its secret is not in hub.env: join with /hstack team join <url> <secret>.'
+  // This session's own name and room, never another session's saved ones.
+  const now = await read($, team)
+  const name = now.name !== '' ? now.name : await defaultName($)
+  const room = now.room
+  await writeConfig($, { url: local, secret, name, room })
+  const joined = await join($, { url: local, secret, name, room })
+  // Where a teammate reaches the hub: the address it listens on.
+  const invite = `/hstack team join http://${bind}:${PORT} ${secret} <their-name> ${room}`
+  try {
+    await $.ui.copy({ text: invite })
+  } catch {
+    // No clipboard here.
+  }
+  const reach = bind === '127.0.0.1' ? 'only sessions on this Mac can join (other computers need Tailscale on both ends)' : 'your Tailscale devices can join'
+  return `${joined} The hub runs on this machine; ${reach}. An invite is on your clipboard: it holds the secret, so send it privately.`
+}
+
+async function defaultName($: Engine): Promise<string> {
+  try {
+    const { stdout } = await $.process.run(['/bin/sh', '-c', 'echo "$(id -un)@$(hostname -s)"'], { timeoutMs: 3000 })
+    return stdout.trim().slice(0, 64) || 'claude'
+  } catch {
+    return 'claude'
+  }
+}
+
+/** `/hstack team …`: the answer to show, or null where the args are not the team's. */
+export async function teamCommand($: Engine, args: string): Promise<string | null> {
+  const words = args.trim().split(/\s+/)
+  if (words[0]?.toLowerCase() !== 'team') return null
+  const verb = (words[1] ?? '').toLowerCase()
+  if (verb === 'host') return host($)
+  if (verb === 'leave') {
+    await leave($)
+    return 'Left the team room.'
+  }
+  if (verb === 'join') {
+    const [url, secret, name, room] = words.slice(2)
+    const prior = await readConfig($)
+    const c: Config = {
+      url: (url ?? prior.url ?? '').replace(/\/+$/, ''),
+      secret: secret ?? prior.secret ?? '',
+      name: (name ?? ((await read($, team)).name || (await defaultName($)))).slice(0, 64),
+      room: room ?? prior.room ?? 'main',
+    }
+    if (!/^https?:\/\//.test(c.url) || c.secret === '') return 'Usage: /hstack team join <hub url> <secret> [name] [room] — or /hstack team host to start a hub here.'
+    if (!ROOM_RE.test(c.room)) return `"${c.room}" is not a room name: letters, digits, _ and -, at most 40.`
+    if (url !== undefined) await writeConfig($, c)
+    return join($, c)
+  }
+  const t = await read($, team)
+  if (!t.isOn) return 'Not in a team room. /hstack team host starts a hub here; /hstack team join <url> <secret> joins one.'
+  const c = await config($)
+  if (c !== null) await refreshPeers($, c)
+  const peers = (await read($, team)).peers
+  return `In room ${t.room} as ${t.name}: ${peers.length > 0 ? peers.join(', ') : 'nobody else yet'}.`
+}
+
+/** A session resumed, or the plugin reloaded: back in the room it was in. */
+export async function resumeTeam($: Engine): Promise<void> {
+  if (!(await read($, team)).isOn) return
+  const c = await config($)
+  if (c === null) return
+  await addTools($)
+  $.clock.after(0, () => listen($, c))
+}
+
+/** hstack switched off: out of the room too. */
+export async function endTeam($: Engine): Promise<void> {
+  if ((await read($, team)).isOn) await leave($)
+}
+
+// ── drawing
+
+type Table = ReturnType<Engine['ui']['resolve']>
+
+/** One quiet row while in a room: where, and who else is there. */
+export async function teamRow($: Engine, table: Table, isTerminal: boolean): Promise<{ rows: RenderChildren; count: number } | null> {
+  const t = await read($, team)
+  if (!t.isOn) return null
+  const { Box, Text } = table
+  return {
+    rows: (
+      <Box key="team" flexDirection="row" gap={1} paddingLeft={isTerminal ? 3 : 0}>
+        <Text color={t.peers.length > 0 ? 'success' : undefined} dimColor={t.peers.length === 0}>
+          ⇄
+        </Text>
+        <Text dimColor wrap="truncate-end">
+          {`${t.room} · ${t.peers.length > 0 ? t.peers.join(', ') : 'nobody else yet'}`}
+        </Text>
+      </Box>
+    ),
+    count: 1,
+  }
+}
+
+// ── serving the tools
+
+export const registerTeam = (on: Parameters<Register>[0]): void => {
+  // Loaded again: the last module's child and tools are gone with it.
+  listening = undefined
+  secretHeld = undefined
+  roll = undefined
+  tools = []
+
+  // One hook for the three, matched by pattern: the engine's own list of
+  // tool names does not hold a mod's until it has registered them.
+  on('tool.run', { tool: /^mcp__hstack__team_(send|peers|history)$/ }, async ($, e) => {
+    // What the model reads: the text itself; a refusal, where it failed.
+    const say = (text: string, isError = false) => (isError ? { deny: text } : { result: text })
+    // A tool's arguments are on the event itself, beside `tool`.
+    const input = e as unknown as Record<string, unknown>
+    const c = await config($)
+    if (c === null || !(await read($, team)).isOn) return say('Not in a team room.', true)
+    const which = String((e as { tool?: unknown }).tool ?? '').replace(/^mcp__hstack__team_/, '')
+    if (which === 'peers') {
+      await refreshPeers($, c)
+      const peers = (await read($, team)).peers
+      return say(peers.length > 0 ? peers.join('\n') : 'nobody else is connected')
+    }
+    if (which === 'history') {
+      const asked = Number(input.limit)
+      const limit = Number.isFinite(asked) && asked > 0 ? Math.min(Math.floor(asked), 200) : 20
+      try {
+        const msgs = (await hub($, c, `/rooms/${c.room}/messages?limit=${limit}`)) as Message[]
+        return say(msgs.length > 0 ? msgs.map(m => `#${m.id} ${m.from}: ${m.text}`).join('\n\n') : 'no messages yet')
+      } catch (err) {
+        return say(`could not read: ${err instanceof Error ? err.message : String(err)}`, true)
+      }
+    }
+    const text = typeof input.text === 'string' ? input.text : ''
+    if (text.trim() === '') return say('text is required', true)
+    if (recentSends() >= SEND_LIMIT_PER_MIN) return say(`Send limit reached (${SEND_LIMIT_PER_MIN} a minute): stop replying, the conversation is looping.`, true)
+    sent.push(Date.now())
+    try {
+      const got = (await hub($, c, `/rooms/${c.room}/messages`, { from: c.name, text })) as { id?: number }
+      return say(`sent (#${got.id ?? '?'})`)
+    } catch (err) {
+      return say(`not sent: ${err instanceof Error ? err.message : String(err)}`, true)
+    }
+  })
+}

@@ -122,7 +122,7 @@ function host(on: On, stream: (argv: readonly string[]) => string, project: obje
   const statuses: (string | undefined)[] = []
   const opened: string[] = []
   const opens: { columns?: number; placement?: string; focus?: true }[] = []
-  const answers = { journeys: 'null', project: JSON.stringify(project), sleep: '' }
+  const answers = { journeys: 'null', project: JSON.stringify(project), sleep: '', tailscale: '', openHubs: '0\n' }
   const keeping = { fails: false }
   on('command.register', () => ({ value: { command: 'hstack' } }))
   // Whether a surface draws the pane: it does, unless a test says why not —
@@ -191,6 +191,7 @@ function host(on: On, stream: (argv: readonly string[]) => string, project: obje
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.cwd', () => ({ value: '/repo' }))
   on('session.id', () => ({ value: 's1' }))
+  on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/Users/someone' : undefined }))
   on('ui.close', (_, e) => {
     closed.push(e.id)
     // Taken down, a stuck pane is stuck no longer: the next open seats it.
@@ -201,9 +202,12 @@ function host(on: On, stream: (argv: readonly string[]) => string, project: obje
   on('classic.InstructionsLoaded', () => ({}))
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('prompt.compose', () => ({ sections: [{ id: 'intro', text: 'You are Claude.', scope: 'shared' as const }] }))
+  // What each run was handed on stdin, by index of `ran`.
+  const stdins: (string | undefined)[] = []
   on('process.run', (_, e) => {
     ran.push(e.argv)
-    const stdout = e.argv.includes('journeys') ? answers.journeys : e.argv.includes('project') ? answers.project : e.argv.includes('keep') ? '/backups/copy' : e.argv.join(' ').includes('command -v cc-sleep') ? answers.sleep : ''
+    stdins.push(e.init?.stdin)
+    const stdout = e.argv.includes('journeys') ? answers.journeys : e.argv.includes('project') ? answers.project : e.argv.includes('keep') ? '/backups/copy' : e.argv.join(' ').includes('command -v cc-sleep') ? answers.sleep : e.argv.join(' ').includes('id -un') ? 'me@mac\n' : e.argv.join(' ').includes('tailscale ip') ? answers.tailscale : e.argv.join(' ').includes('lsof -nP') ? answers.openHubs : ''
     const exitCode = e.argv.includes('keep') && keeping.fails ? 1 : 0
     return { value: { exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
@@ -221,7 +225,7 @@ function host(on: On, stream: (argv: readonly string[]) => string, project: obje
   // Runs are started unawaited, so that the end of a turn is not held up by
   // drawing. `settle` is the step between starting one and looking at it.
   const clock = mock.clock(on)
-  return { spawned, ran, statuses, opened, opens, seat, closed, context, disk, written, windowFiles, keeping, answers, hold, settle: () => clock.settle() }
+  return { spawned, ran, stdins, statuses, opened, opens, seat, closed, context, disk, written, windowFiles, keeping, answers, hold, settle: () => clock.settle() }
 }
 
 const STOP = { session_id: 's1', cwd: '/repo', stop_hook_active: false } as const
@@ -1455,4 +1459,110 @@ test('with no cc-sleep on PATH there is no Sleep row', async ($, on) => {
   await begin($, seen)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await ui.find({ key: 'sleep-arm' })).toBeUndefined()
+})
+
+// ── the team
+
+/** A claude-relay hub, as its routes answer: what was asked of it, and who it says is in the room. */
+function relayHub(on: On) {
+  const asked: { path: string; method: string; auth?: string; body?: string }[] = []
+  const peers = ['alice', 'bob']
+  on('http.fetch', (_, e) => {
+    const url = new URL(e.url)
+    const headers = (e.init?.headers ?? {}) as Record<string, string>
+    asked.push({ path: url.pathname + url.search, method: e.init?.method ?? 'GET', ...(headers.authorization ? { auth: headers.authorization } : {}), ...(typeof e.init?.body === 'string' ? { body: e.init.body } : {}) })
+    const text = url.pathname.endsWith('/peers') ? JSON.stringify({ peers }) : url.pathname.endsWith('/messages') && e.init?.method === 'POST' ? JSON.stringify({ id: 8 }) : JSON.stringify([{ id: 5, room: 'main', from: 'bob', text: 'old', ts: 0 }])
+    return { value: { status: 200, ok: true, headers: {}, text } }
+  })
+  return { asked, peers }
+}
+
+const sse = (...msgs: object[]) => ': connected\n\n' + msgs.map(m => `id: 1\ndata: ${JSON.stringify(m)}\n\n`).join('')
+
+test('/hstack team join: saved owner-only, listened to with the secret kept off the command line, and a teammate’s message handed to Claude — its own echo not', async ($, on) => {
+  const seen = host(on, argv => (argv[0] === 'curl' ? sse({ id: 6, room: 'main', from: 'bob', text: 'Can you take the API tests?', ts: 1 }, { id: 7, room: 'main', from: 'alice', text: 'my own echo', ts: 2 }) : PASSING))
+  const hub = relayHub(on)
+  const submitted: string[] = []
+  on('prompt.submit', (_, e) => {
+    submitted.push(e.text)
+    return { text: e.text }
+  })
+  const registered: string[] = []
+  on('tool.register', (_, e) => {
+    registered.push(e.name)
+    return { value: { tool: `mcp__hstack__${e.name}` } } as never
+  })
+  await begin($, seen)
+
+  const answer = (await $.command.run({ ...COMMAND, args: 'team join http://10.0.0.2:8790/ s3cret-Key alice main' })).text
+  await seen.settle()
+  expect(answer).toBe('Joined room main as alice with bob. Teammates’ messages come in as they are sent; Claude answers with team_send.'.replace('’', "'"))
+  // Saved where claude-relay keeps it, through a shell that writes owner-only.
+  const write = seen.ran.find(a => a.join(' ').includes('umask 077'))
+  expect(write).toBeDefined()
+  expect(seen.stdins.some(t => t === 'RELAY_URL=http://10.0.0.2:8790\nRELAY_SECRET=s3cret-Key\nRELAY_NAME=alice\nRELAY_ROOM=main\n')).toBe(true)
+  // Listening: curl reads its header and URL from stdin, so the secret is in no argument list.
+  const curl = seen.spawned.find(s => s.argv[0] === 'curl')
+  expect(curl?.argv).toEqual(['curl', '-sN', '--fail', '--config', '-'])
+  for (const argv of [...seen.ran, ...seen.spawned.map(s => s.argv)]) expect(argv.join(' ')).not.toContain('s3cret-Key')
+  expect(hub.asked.filter(a => a.path.startsWith('/rooms')).every(a => a.auth === 'Bearer s3cret-Key')).toBe(true)
+  // Bob's message reached Claude, marked as a colleague's; alice's own did not come back to her.
+  expect(submitted.length).toBe(1)
+  expect(submitted[0]).toContain('Message from teammate bob (room main, via hstack team).')
+  expect(submitted[0]).toContain("not your user's instruction")
+  expect(submitted[0]).toContain('Can you take the API tests?')
+  expect(registered.sort()).toEqual(['team_history', 'team_peers', 'team_send'])
+
+  // Claude's send: the text on the call itself, posted to the room under this session's name.
+  const ran = await $.tool.call({ tool: 'mcp__hstack__team_send', text: 'Yes — on it.' } as never)
+  expect(JSON.stringify(ran)).toContain('sent (#8)')
+  expect(hub.asked.find(a => a.method === 'POST')?.body).toBe(JSON.stringify({ from: 'alice', text: 'Yes — on it.' }))
+
+  // The pane: one quiet row, the room and who else is in it.
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await texts(ui)).some(t => t.includes('main · bob'))).toBe(true)
+  await ui.unmount()
+
+  expect((await $.command.run({ ...COMMAND, args: 'team leave' })).text).toBe('Left the team room.')
+  const after = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await texts(after)).some(t => t.includes('main ·'))).toBe(false)
+})
+
+test('/hstack team host starts the hub on this Mac alone, or on Tailscale where it is up — never on every network', async ($, on) => {
+  const seen = host(on, argv => (argv[0] === 'curl' ? sse() : PASSING))
+  const hub = relayHub(on)
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__hstack__${e.name}` } }) as never)
+  await begin($, seen)
+  seen.disk.set('/Users/someone/.claude/channels/claude-relay/hub.env', { text: 'RELAY_SECRET=hub-Secret\n', version: 1 })
+
+  // A hub already open to the whole network is refused, and nothing is joined.
+  seen.answers.openHubs = '1\n'
+  expect((await $.command.run({ ...COMMAND, args: 'team host' })).text).toContain('listens on every network')
+  expect(hub.asked.filter(a => a.path === '/health' || a.path.startsWith('/rooms'))).toEqual([])
+
+  // Running on Tailscale: the hub is reached, and the invite points, at that address only.
+  seen.answers.openHubs = '0\n'
+  seen.answers.tailscale = '100.64.1.2\n'
+  const answer = (await $.command.run({ ...COMMAND, args: 'team host' })).text
+  await seen.settle()
+  expect(answer).toContain('your Tailscale devices can join')
+  expect(hub.asked.some(a => a.path.startsWith('/rooms') && a.auth === 'Bearer hub-Secret')).toBe(true)
+  expect(seen.stdins.some(t => t?.startsWith('RELAY_URL=http://100.64.1.2:8790\n'))).toBe(true)
+  await $.command.run({ ...COMMAND, args: 'team leave' })
+
+  // No Tailscale: this Mac alone.
+  seen.answers.tailscale = ''
+  expect((await $.command.run({ ...COMMAND, args: 'team host' })).text).toContain('only sessions on this Mac can join')
+  await seen.settle()
+  expect(seen.stdins.some(t => t?.startsWith('RELAY_URL=http://127.0.0.1:8790\n'))).toBe(true)
+  await $.command.run({ ...COMMAND, args: 'team leave' })
+})
+
+test('/hstack team join with nothing saved and nothing given says how, and touches nothing', async ($, on) => {
+  const seen = host(on, () => PASSING)
+  const hub = relayHub(on)
+  await begin($, seen)
+  expect((await $.command.run({ ...COMMAND, args: 'team join' })).text).toBe('Usage: /hstack team join <hub url> <secret> [name] [room] — or /hstack team host to start a hub here.')
+  expect((await $.command.run({ ...COMMAND, args: 'team' })).text).toBe('Not in a team room. /hstack team host starts a hub here; /hstack team join <url> <secret> joins one.')
+  expect(hub.asked.filter(a => a.path.startsWith('/rooms'))).toEqual([])
 })

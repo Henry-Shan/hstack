@@ -299,6 +299,20 @@ export type HstackTrack = {
   pausedAt?: number
 }
 
+/** This session in a claude-relay room, as hstack's client of it. */
+export type HstackTeam = {
+  isOn: boolean
+  /** The hub's address. */
+  url: string
+  room: string
+  /** How this session signs its messages. */
+  name: string
+  /** The others connected to the room, as last asked. */
+  peers: string[]
+  /** The newest message seen, so a reconnect does not deliver it again. */
+  lastId: number
+}
+
 /** A sleep armed for when this session's turn ends. */
 export type HstackSleep = {
   /** The command that does it, found on PATH; absent where there is none. */
@@ -339,6 +353,8 @@ declare module 'claude-code' {
       sessionId: string
       /** What was last read here, and where it was paused. */
       track: Shaped<HstackTrack | null>
+      /** The team room this session is in, if any. */
+      team: Shaped<HstackTeam>
     }
   }
 }

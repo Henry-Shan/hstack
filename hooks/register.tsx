@@ -54,6 +54,7 @@ import { HOST_WORDS, pieces, short } from './context'
 import { after, answer, askUndo, byHand, dropUndo, handOver, metered, mirror, switchLive } from './live'
 import type { Asked, Policy, Size } from './live'
 import { look, registerVoice, switchVoice, voiceRows } from './speak'
+import { endTeam, registerTeam, resumeTeam, teamCommand, teamRow } from './team'
 
 const PANE = 'hstack'
 const TITLE = 'hstack'
@@ -246,6 +247,7 @@ async function switchOn($: Engine, on: boolean): Promise<void> {
   // In the background: the voice's server and the sleep command are looked for
   // without holding up the switch, whose own writes come next.
   void switchVoice($, on)
+  if (!on) await endTeam($)
   try {
     await $.process.run(['node', engine($), on ? 'on' : 'off', '--session', await $.session.id()], { timeoutMs: 15_000 })
   } catch {
@@ -1318,6 +1320,8 @@ function guidance(p: HstackProject | null): string | null {
 export const register: Register = on => {
   // The voice and the sleep: their own module, drawn as two rows under the stages.
   registerVoice(on)
+  // The team: sessions on other machines, through a claude-relay hub.
+  registerTeam(on)
 
   // A new session gets the command and nothing else. hstack used to start
   // with every session it was installed in: its workflow in Claude's
@@ -1328,13 +1332,14 @@ export const register: Register = on => {
     await $.command.register({
       name: 'hstack',
       description: 'Switch hstack on in this session and show its pane; `off` switches it off, `pause` and `resume` its end-of-turn gate, `context` lets Claude edit its own context',
-      argumentHint: '[off|pause|resume|context|context off|context undo]',
+      argumentHint: '[off|pause|resume|context|context off|context undo|team host|team join <url> <secret>|team leave]',
     })
     const started = await next(e)
     // A session being resumed, or the plugin reloaded, was already asked in.
     if (await read($, isOn)) {
       void sync($)
       void meter($, true)
+      void resumeTeam($)
     }
     return started
   })
@@ -1354,6 +1359,14 @@ export const register: Register = on => {
     }
     const wasOn = await read($, isOn)
     if (!wasOn) await switchOn($, true)
+    // `/hstack team …`: the room shared with sessions on other machines.
+    const teamed = await teamCommand($, e.args)
+    if (teamed !== null) {
+      // The room's row is in the pane: shown, as any /hstack shows it.
+      await update($, isDismissed, () => false)
+      void openPane($)
+      return { text: teamed }
+    }
     // `/hstack context`: let Claude edit the conversation it reads. Its own
     // switch, off until asked for: it changes what a session is, not only
     // what is checked at its end.
@@ -1720,6 +1733,7 @@ export const register: Register = on => {
     // Started now and waited for later, so the voice's rows add no wait of their own to the drawing.
     // Sized to the column the rows stand in: the rail, with the whole window.
     const voicing = voiceRows($, table, isTerminal, RAIL)
+    const teaming = teamRow($, table, isTerminal)
     const r = await read($, run)
     const paused = await read($, isPaused)
     const claudes = await read($, live)
@@ -2619,6 +2633,7 @@ export const register: Register = on => {
     )
 
     const voiced = await voicing
+    const teamed = await teaming
     const rows = (
       <Box flexDirection="column">
         {stageRow('context', contextTone, contextLine, '')}
@@ -2636,6 +2651,7 @@ export const register: Register = on => {
           </Box>
         )}
         {voiced?.rows}
+        {teamed?.rows}
       </Box>
     )
 
@@ -2723,7 +2739,7 @@ export const register: Register = on => {
         {rows}
       </Box>
     )
-    const headRows = (isTerminal ? 2 : overall !== '' ? 1 : 0) + (used !== null ? 1 : 0) + 3 + (hasBrowser ? 1 : 0) + (voiced?.count ?? 0)
+    const headRows = (isTerminal ? 2 : overall !== '' ? 1 : 0) + (used !== null ? 1 : 0) + 3 + (hasBrowser ? 1 : 0) + (voiced?.count ?? 0) + (teamed?.count ?? 0)
     return (
       <Box flexDirection="column">
         {isPinned ? <Box height={headRows} /> : head}
