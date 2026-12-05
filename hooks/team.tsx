@@ -171,7 +171,7 @@ function listen($: Engine, c: Config): void {
   const me = { stop: false }
   listening = me
   roll?.cancel()
-  roll = $.clock.every(15_000, () => {
+  roll = $.clock.every(4_000, () => {
     if (!me.stop) void refreshPeers($, c)
   })
   void (async () => {
@@ -256,6 +256,12 @@ async function dropTools(): Promise<void> {
 
 async function join($: Engine, c: Config): Promise<string> {
   try {
+    // Two sessions under one name see nobody: each takes the other for itself.
+    // A name the room already holds — and not by this session — gets this session's mark.
+    const now = await read($, team)
+    const isUs = listening !== undefined && now.isOn && now.url === c.url && now.room === c.room && now.name === c.name
+    const taken = ((await hub($, c, `/rooms/${c.room}/peers`)) as { peers?: string[] }).peers ?? []
+    if (!isUs && taken.includes(c.name)) c = { ...c, name: `${c.name.slice(0, 58)}-${(await $.session.id()).slice(0, 4)}` }
     // Start after what is there: a room's history is read with team_history, not replayed as new.
     const recent = (await hub($, c, `/rooms/${c.room}/messages?limit=1`)) as Message[]
     const lastId = recent.at(-1)?.id ?? 0
@@ -338,8 +344,8 @@ async function host($: Engine): Promise<string> {
 
 async function defaultName($: Engine): Promise<string> {
   try {
-    const { stdout } = await $.process.run(['/bin/sh', '-c', 'echo "$(id -un)@$(hostname -s)"'], { timeoutMs: 3000 })
-    return stdout.trim().slice(0, 64) || 'claude'
+    const { stdout } = await $.process.run(['/bin/sh', '-c', 'id -un'], { timeoutMs: 3000 })
+    return `${stdout.trim().slice(0, 50) || 'claude'}-${(await $.session.id()).slice(0, 4)}`
   } catch {
     return 'claude'
   }
@@ -435,26 +441,40 @@ export async function teamRow($: Engine, table: Table, isTerminal: boolean): Pro
       <Text dimColor>{` ${label} `}</Text>
     </Button>
   )
+  const isLive = t.isOn && t.peers.length > 0
+  // Its own box, apart from the rows above: the room and its buttons, then who is in it.
   return {
     rows: (
-      <Box key="team" flexDirection="row" gap={1} paddingLeft={isTerminal ? 3 : 0}>
-        <Text color={t.isOn && t.peers.length > 0 ? 'success' : undefined} dimColor={!t.isOn || t.peers.length === 0}>
-          ⇄
-        </Text>
-        {t.isOn ? (
+      <Box key="team" flexDirection="column" borderStyle="round" borderDimColor paddingX={1} marginTop={1} marginLeft={isTerminal ? 1 : 0}>
+        <Box key="team-head" flexDirection="row" gap={1}>
+          <Text color={isLive ? 'success' : undefined} dimColor={!isLive}>
+            ⇄
+          </Text>
           <Box key="team-room" flexGrow={1}>
-            <Text dimColor wrap="truncate-end">
-              {`${t.room} · ${t.peers.length > 0 ? t.peers.join(', ') : 'nobody else yet'}`}
+            <Text bold={t.isOn} dimColor={!t.isOn} wrap="truncate-end">
+              {t.isOn ? t.room : 'team'}
             </Text>
           </Box>
-        ) : (
-          <Box key="team-room" flexGrow={1} />
+          {t.isOn ? button('team-invite', 'invite', 'invite') : button('team-host', 'host', 'host')}
+          {t.isOn ? button('team-leave', 'leave', 'leave') : button('team-join', 'join', 'join')}
+        </Box>
+        {t.isOn && (
+          <Box key="team-peers" flexDirection="row" paddingLeft={2}>
+            <Text wrap="truncate-end">
+              <Text dimColor>{t.name}</Text>
+              {t.peers.length > 0 ? t.peers.map(p => (
+                <Text key={p}>
+                  <Text dimColor>{'  ·  '}</Text>
+                  <Text color="success">●</Text> {p}
+                </Text>
+              )) : <Text dimColor>{'  ·  nobody else yet'}</Text>}
+            </Text>
+          </Box>
         )}
-        {t.isOn ? button('team-invite', 'invite', 'invite') : button('team-host', 'host', 'host')}
-        {t.isOn ? button('team-leave', 'leave', 'leave') : button('team-join', 'join', 'join')}
       </Box>
     ),
-    count: 1,
+    // The space above, the two edges, and its one or two lines.
+    count: 3 + (t.isOn ? 2 : 1),
   }
 }
 

@@ -1466,7 +1466,8 @@ test('with no cc-sleep on PATH there is no Sleep row', async ($, on) => {
 /** A claude-relay hub, as its routes answer: what was asked of it, and who it says is in the room. */
 function relayHub(on: On) {
   const asked: { path: string; method: string; auth?: string; body?: string }[] = []
-  const peers = ['alice', 'bob']
+  // Who the hub says is listening; a session that joins is added by the test that needs it.
+  const peers = ['bob']
   on('http.fetch', (_, e) => {
     const url = new URL(e.url)
     const headers = (e.init?.headers ?? {}) as Record<string, string>
@@ -1520,12 +1521,29 @@ test('/hstack team join: saved owner-only, listened to with the secret kept off 
 
   // The pane: one quiet row, the room and who else is in it.
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await texts(ui)).some(t => t.includes('main · bob'))).toBe(true)
+  // The team's own box: the room with its buttons, then this session and who else is in it.
+  const all = await texts(ui)
+  expect(all.some(t => t === 'main')).toBe(true)
+  expect(all.some(t => t.includes('bob'))).toBe(true)
   await ui.unmount()
 
   expect((await $.command.run({ ...COMMAND, args: 'team leave' })).text).toBe('Left the team room.')
   const after = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await texts(after)).some(t => t.includes('main ·'))).toBe(false)
+  expect((await texts(after)).some(t => t.includes('bob'))).toBe(false)
+})
+
+test('a name another session in the room already holds gets this session’s mark, so the two see each other', async ($, on) => {
+  const seen = host(on, argv => (argv[0] === 'curl' ? sse() : PASSING))
+  const hub = relayHub(on)
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__hstack__${e.name}` } }) as never)
+  await begin($, seen)
+  hub.peers.push('alice')
+  const answer = (await $.command.run({ ...COMMAND, args: 'team join http://10.0.0.2:8790 s3cret-Key alice main' })).text
+  expect(answer).toContain('as alice-s1 with alice, bob')
+  // With no name given, the session keeps the one it had.
+  await $.command.run({ ...COMMAND, args: 'team leave' })
+  hub.peers.splice(0)
+  expect((await $.command.run({ ...COMMAND, args: 'team join http://10.0.0.2:8790 s3cret-Key <their-name> main' })).text).toContain('as alice-s1')
 })
 
 test('/hstack team host starts the hub on this Mac alone, or on Tailscale where it is up — never on every network', async ($, on) => {
@@ -1589,7 +1607,7 @@ test('the team row is clicked, not typed: host and join outside a room — join 
   await seen.settle()
   expect(toasts.at(-1)).toContain('Joined room main as me@mac')
   expect(hub.asked.some(a => a.path.startsWith('/rooms') && a.auth === 'Bearer inv-Secret')).toBe(true)
-  expect((await texts(ui)).some(t => t.includes('main · '))).toBe(true)
+  expect((await texts(ui)).some(t => t === 'main')).toBe(true)
   expect([await label('team-invite'), await label('team-leave')]).toEqual(['invite', 'leave'])
 
   // Invite: the same line, for the next teammate, on the clipboard.
