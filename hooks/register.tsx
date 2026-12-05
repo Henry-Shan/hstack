@@ -53,6 +53,7 @@ import { managingContext } from './clm/prompts'
 import { HOST_WORDS, pieces, short } from './context'
 import { after, answer, askUndo, byHand, dropUndo, handOver, metered, mirror, switchLive } from './live'
 import type { Asked, Policy, Size } from './live'
+import { look, registerVoice, switchVoice, voiceRows } from './speak'
 
 const PANE = 'hstack'
 const TITLE = 'hstack'
@@ -242,6 +243,9 @@ async function show($: Engine): Promise<void> {
  */
 async function switchOn($: Engine, on: boolean): Promise<void> {
   await update($, isOn, () => on)
+  // In the background: the voice's server and the sleep command are looked for
+  // without holding up the switch, whose own writes come next.
+  void switchVoice($, on)
   try {
     await $.process.run(['node', engine($), on ? 'on' : 'off', '--session', await $.session.id()], { timeoutMs: 15_000 })
   } catch {
@@ -1312,6 +1316,9 @@ function guidance(p: HstackProject | null): string | null {
 }
 
 export const register: Register = on => {
+  // The voice and the sleep: their own module, drawn as two rows under the stages.
+  registerVoice(on)
+
   // A new session gets the command and nothing else. hstack used to start
   // with every session it was installed in: its workflow in Claude's
   // instructions, a snapshot at each prompt, the gate at each stop. The
@@ -1437,6 +1444,8 @@ export const register: Register = on => {
 
   on('turn.complete', async ($, e, next) => {
     const completed = await next(e)
+    // A new reply to read, and the voice's server may have come or gone.
+    if (e.agentId === undefined && (await read($, isOn))) void look($)
     // The request that was just answered is the one to show, where the card is showing requests.
     if (e.agentId === undefined && (await read($, isOn)) && (await read($, stages)).view === 'sent') void readSent($)
     // An edit Claude made to its context this turn becomes the transcript
@@ -1708,6 +1717,8 @@ export const register: Register = on => {
     const RAIL = isWide ? Math.max(44, Math.min(60, Math.round(across * 0.3))) : across
     const cardRows = isWide ? Math.max(12, e.props.scroll.bodyRows - 3) : 0
 
+    // Started now and waited for later, so the voice's rows add no wait of their own to the drawing.
+    const voicing = voiceRows($, table, isTerminal)
     const r = await read($, run)
     const paused = await read($, isPaused)
     const claudes = await read($, live)
@@ -2606,6 +2617,7 @@ export const register: Register = on => {
       </Text>
     )
 
+    const voiced = await voicing
     const rows = (
       <Box flexDirection="column">
         {stageRow('context', contextTone, contextLine, '')}
@@ -2622,6 +2634,7 @@ export const register: Register = on => {
             {done.length > 0 && channels.every(c => c.mark === '–') && <Text dimColor>no three-channel fixture</Text>}
           </Box>
         )}
+        {voiced?.rows}
       </Box>
     )
 
@@ -2709,7 +2722,7 @@ export const register: Register = on => {
         {rows}
       </Box>
     )
-    const headRows = (isTerminal ? 2 : overall !== '' ? 1 : 0) + (used !== null ? 1 : 0) + 3 + (hasBrowser ? 1 : 0)
+    const headRows = (isTerminal ? 2 : overall !== '' ? 1 : 0) + (used !== null ? 1 : 0) + 3 + (hasBrowser ? 1 : 0) + (voiced?.count ?? 0)
     return (
       <Box flexDirection="column">
         {isPinned ? <Box height={headRows} /> : head}

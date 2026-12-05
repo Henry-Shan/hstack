@@ -269,6 +269,36 @@ export type HstackRun = {
   error?: string
 }
 
+/**
+ * The voice: a local text-to-speech server reading Claude's replies aloud,
+ * as its own status reports it. hstack only draws and steers it.
+ */
+export type HstackVoice = {
+  /** The server answered the last time it was asked. */
+  isUp: boolean
+  state: 'idle' | 'speaking'
+  /** The paragraph being read, 0-based, among `total`. */
+  para: number
+  total: number
+  /** Playback speed, 0.5 to 3. */
+  rate: number
+  /** The first words of the paragraph being read. */
+  preview: string
+  /** Whose reading it is: a block's id (`session:hash`) when hstack started it. */
+  id: string
+  /** Where the person stopped, so Read carries on from there. */
+  stoppedAt?: { id: string; para: number }
+}
+
+/** A sleep armed for when this session's turn ends. */
+export type HstackSleep = {
+  /** The command that does it, found on PATH; absent where there is none. */
+  command?: string
+  isArmed: boolean
+  /** When it was armed, ms since the epoch. */
+  at?: number
+}
+
 declare module 'claude-code' {
   interface PluginState {
     hstack: {
@@ -288,6 +318,16 @@ declare module 'claude-code' {
       isOn: boolean
       /** Live context: the conversation as a file its reader may edit. */
       context: Shaped<HstackContext>
+      /** The voice reading replies aloud, as last seen. */
+      voice: Shaped<HstackVoice>
+      /** hstack is on here, as the voice's module knows it. */
+      isVoiceOn: boolean
+      /** The theme's light or dark, for the reader's highlight. */
+      isLight: boolean
+      /** A sleep armed for when the turn ends. */
+      sleep: Shaped<HstackSleep>
+      /** This session's id, kept for drawing, where asking the engine is not allowed. */
+      sessionId: string
     }
   }
 }

@@ -2,6 +2,8 @@ import type { On } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
+import { idOf, units } from './speak'
+
 const PANE = {
   plugin: 'hstack',
   component: 'Pane',
@@ -120,7 +122,7 @@ function host(on: On, stream: (argv: readonly string[]) => string, project: obje
   const statuses: (string | undefined)[] = []
   const opened: string[] = []
   const opens: { columns?: number; placement?: string; focus?: true }[] = []
-  const answers = { journeys: 'null', project: JSON.stringify(project) }
+  const answers = { journeys: 'null', project: JSON.stringify(project), sleep: '' }
   const keeping = { fails: false }
   on('command.register', () => ({ value: { command: 'hstack' } }))
   // Whether a surface draws the pane: it does, unless a test says why not —
@@ -201,7 +203,7 @@ function host(on: On, stream: (argv: readonly string[]) => string, project: obje
   on('prompt.compose', () => ({ sections: [{ id: 'intro', text: 'You are Claude.', scope: 'shared' as const }] }))
   on('process.run', (_, e) => {
     ran.push(e.argv)
-    const stdout = e.argv.includes('journeys') ? answers.journeys : e.argv.includes('project') ? answers.project : e.argv.includes('keep') ? '/backups/copy' : ''
+    const stdout = e.argv.includes('journeys') ? answers.journeys : e.argv.includes('project') ? answers.project : e.argv.includes('keep') ? '/backups/copy' : e.argv.join(' ').includes('command -v cc-sleep') ? answers.sleep : ''
     const exitCode = e.argv.includes('keep') && keeping.fails ? 1 : 0
     return { value: { exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
@@ -1299,4 +1301,152 @@ test('/hstack says whether the pane is drawn: the engine\'s reason when it is no
   expect((await $.command.run({ ...COMMAND, args: '' })).text).toBe('The pane is open, but nothing is drawing it here: no-surface: no page is attached to this session')
   // The same is said by the other forms of the command that open the pane.
   expect((await $.command.run({ ...COMMAND, args: 'context off' })).text).toBe("Live context is off: the conversation is the engine's alone again. The pane is open, but nothing is drawing it here: no-surface: no page is attached to this session")
+})
+
+
+// ── the voice and the sleep
+
+/**
+ * A text-to-speech server on 127.0.0.1:5151, as the person's own answers:
+ * what it was asked, in order, and its status after each.
+ */
+function voiceServer(on: On, opts: { isUp?: boolean } = {}) {
+  const asked: { path: string; query: Record<string, string>; body?: string }[] = []
+  const now = { state: 'idle', para: 0, total: 0, rate: 1.25, preview: '', id: '' }
+  on('http.fetch', (_, e) => {
+    if (opts.isUp === false) throw new Error('connect ECONNREFUSED 127.0.0.1:5151')
+    const url = new URL(e.url)
+    const query: Record<string, string> = {}
+    url.searchParams.forEach((value, key) => {
+      query[key] = value
+    })
+    const body = typeof e.init?.body === 'string' ? e.init.body : undefined
+    asked.push({ path: url.pathname, query, ...(body !== undefined && body !== '' ? { body } : {}) })
+    if (url.pathname === '/speak') {
+      const paras = (JSON.parse(body ?? '{}') as { paras: string[] }).paras
+      const start = Number(query.start ?? 0)
+      Object.assign(now, { state: 'speaking', para: start, total: paras.length, preview: (paras[start] ?? '').split(/\s+/).slice(0, 8).join(' '), id: query.id ?? '' })
+    }
+    if (url.pathname === '/stop') now.state = 'idle'
+    if (url.pathname === '/rate') now.rate = Number(query.value)
+    return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify(now) } }
+  })
+  return { asked, now }
+}
+
+const REPLY = '## Done\n\nThe first paragraph says what changed.\n\n- one point\n- another point\n\n```ts\nconst a = 1\n\nconst b = 2\n```\n\nThe last paragraph.'
+
+test('a reply is cut where a person would point: paragraphs, headings, each item of a list, a fenced block whole', () => {
+  expect(units(REPLY).map(u => u.text)).toEqual(['## Done', 'The first paragraph says what changed.', '- one point', '- another point', '```ts\nconst a = 1\n\nconst b = 2\n```', 'The last paragraph.'])
+  // A blank line before a piece is kept, so the reply is spaced as it was; a list's items stay together.
+  expect(units(REPLY).map(u => u.gap)).toEqual([false, true, true, false, true, true])
+  // A table is one piece; an item's own continuation stays with it.
+  expect(units('| a | b |\n|---|---|\n| 1 | 2 |').length).toBe(1)
+  expect(units('1. first\n   still first\n2. second').map(u => u.text)).toEqual(['1. first\n   still first', '2. second'])
+})
+
+test('with a voice server here, Read reads the last reply, says where it is, stops, and carries on from there', async ($, on) => {
+  const seen = host(on, () => PASSING)
+  const voice = voiceServer(on)
+  on('session.messages', () => ({ value: [{ role: 'user' as const, text: 'go', toolUses: [] }, { role: 'assistant' as const, text: REPLY, toolUses: [] }] }))
+  await begin($, seen)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const line = async (key: string) => ((await ui.find({ key }))?.text ?? '').replace(/\s+/g, ' ').trim()
+  expect(await line('voice-read')).toBe('▶ Read the last reply · or click a paragraph')
+  expect(await line('voice-rate')).toBe('1.25×')
+
+  await ui.press({ key: 'voice-read' })
+  const spoke = voice.asked.find(a => a.path === '/speak')
+  expect(spoke?.query).toEqual({ split: 'json', id: idOf('s1', REPLY), start: '0' })
+  expect(JSON.parse(spoke?.body ?? '{}').paras).toEqual(units(REPLY).map(u => u.text))
+  expect(await line('voice-read')).toBe('■ Stop ¶ 1/6 ## Done')
+  // Next and back while it reads, and none while it does not.
+  await ui.press({ key: 'voice-next' })
+  expect(voice.asked.filter(a => a.path === '/speak').at(-1)?.query.start).toBe('1')
+
+  // Stopped, it says where, and Read carries on from there.
+  await ui.press({ key: 'voice-read' })
+  expect(voice.asked.some(a => a.path === '/stop')).toBe(true)
+  expect(await line('voice-read')).toBe('▶ Read stopped at ¶ 2 · press to carry on')
+  expect(await ui.find({ key: 'voice-next' })).toBeUndefined()
+  await ui.press({ key: 'voice-read' })
+  expect(voice.asked.filter(a => a.path === '/speak').at(-1)?.query.start).toBe('1')
+
+  // The speed steps through its list, one press each.
+  await ui.press({ key: 'voice-rate' })
+  expect(voice.asked.filter(a => a.path === '/rate').at(-1)?.query.value).toBe('1.5')
+  expect(await line('voice-rate')).toBe('1.5×')
+})
+
+test('a paragraph of a reply in the conversation, clicked, is read from there; with no voice server the conversation is drawn as ever', async ($, on) => {
+  const seen = host(on, () => PASSING)
+  const voice = voiceServer(on)
+  await begin($, seen)
+  const message = { plugin: 'hstack', component: 'AssistantMessage', props: { text: REPLY, isFirstOfReply: true }, surface: 'terminal' } as const
+  const ui = await $.ui.mount(message)
+  const id = idOf('s1', REPLY)
+  // Each paragraph keeps its own drawing; its button floats over it.
+  expect((await ui.find({ key: `read-${id}-1` }))?.text.trim()).toBe('▶ read from here')
+  expect((await ui.findAll({ type: 'Markdown' } as never)).map((m: { props?: { text?: string } }) => m.props?.text)).toEqual(units(REPLY).map(u => u.text))
+  await ui.press({ key: `read-${id}-4` })
+  expect(voice.asked.at(-1)?.query).toEqual({ split: 'json', id, start: '4' })
+  // The paragraph being read keeps its button showing, as a stop; the drawing is not refused for it.
+  await ui.redraw()
+  expect((await ui.find({ key: `read-${id}-4` }))?.text.trim()).toBe('■ stop')
+  expect(await ui.keepsBeneath()).toBe(false)
+  await ui.press({ key: `read-${id}-4` })
+  expect(voice.asked.at(-1)?.path).toBe('/stop')
+  await ui.unmount()
+
+  // A summary of what the model wrote between tools is not a reply to read.
+  const summary = await $.ui.mount({ ...message, props: { ...message.props, isSummary: true } })
+  expect(await summary.keepsBeneath()).toBe(true)
+  await summary.unmount()
+})
+
+test('with no voice server answering, there is no Read row and the conversation is the engine’s own', async ($, on) => {
+  const seen = host(on, () => PASSING)
+  voiceServer(on, { isUp: false })
+  await begin($, seen)
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await pane.find({ key: 'voice-read' })).toBeUndefined()
+  const ui = await $.ui.mount({ plugin: 'hstack', component: 'AssistantMessage', props: { text: REPLY, isFirstOfReply: true }, surface: 'terminal' })
+  expect(await ui.keepsBeneath()).toBe(true)
+})
+
+test('before /hstack, nothing of the voice: no row, no clickable paragraphs, no request to the server', async ($, on) => {
+  host(on, () => PASSING)
+  const voice = voiceServer(on)
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ plugin: 'hstack', component: 'AssistantMessage', props: { text: REPLY, isFirstOfReply: true }, surface: 'terminal' })
+  expect(await ui.keepsBeneath()).toBe(true)
+  expect(voice.asked).toEqual([])
+})
+
+test('Sleep shows the session id, copies it when pressed, and runs cc-sleep for this session where it is installed', async ($, on) => {
+  const seen = host(on, () => PASSING)
+  voiceServer(on, { isUp: false })
+  // Found on PATH, as the person's own is.
+  seen.answers.sleep = '/Users/someone/.local/bin/cc-sleep\n'
+  const copied: string[] = []
+  on('ui.copy', (_, e) => {
+    copied.push(e.text)
+    return { value: { isCopied: true as const } }
+  })
+  await begin($, seen)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(((await ui.find({ key: 'sleep-arm' }))?.text ?? '').replace(/\s+/g, ' ').trim()).toBe('☾ Sleep')
+  expect((await ui.find({ key: 'sleep-id' }))?.text.trim()).toBe('s1')
+  await ui.press({ key: 'sleep-id' })
+  expect(copied).toEqual(['s1'])
+  await ui.press({ key: 'sleep-arm' })
+  expect(seen.spawned.at(-1)?.argv).toEqual(['/Users/someone/.local/bin/cc-sleep', 's1'])
+})
+
+test('with no cc-sleep on PATH there is no Sleep row', async ($, on) => {
+  const seen = host(on, () => PASSING)
+  voiceServer(on, { isUp: false })
+  await begin($, seen)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ key: 'sleep-arm' })).toBeUndefined()
 })
