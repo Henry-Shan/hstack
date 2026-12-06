@@ -1525,6 +1525,10 @@ test('/hstack team join: saved owner-only, listened to with the secret kept off 
   const all = await texts(ui)
   expect(all.some(t => t === 'tiger')).toBe(true)
   expect(all.some(t => t.includes('main'))).toBe(false)
+  // The room's conversation, the same in every session: what was there before the join, a teammate's message, this session's own.
+  expect(all.some(t => t === 'old')).toBe(true)
+  expect(all.some(t => t === 'Can you take the API tests?')).toBe(true)
+  expect(all.some(t => t === 'my own echo')).toBe(true)
   expect(all.some(t => t.includes('bob'))).toBe(true)
   await ui.unmount()
 
@@ -1655,6 +1659,25 @@ test('the team shares what each session is doing: a status as each turn ends, ke
   await $.turn.complete({ turnId: 't1', answer: 'Took the email part.', durationMs: 1, isAborted: false, reason: 'answer' })
   await seen.settle()
   expect(hub.asked.filter(a => a.method === 'POST').at(-1)?.body).toBe(JSON.stringify({ from: 'tiger', text: '[status] asked: and then?\nlatest: Took the email part.' }))
+})
+
+test('a long message in the room is wrapped to the pane, a few lines at most, its marks gone, and statuses stay out of the conversation', async ($, on) => {
+  const long = '**Repo survey** for the papers: ' + 'word '.repeat(80) + 'END'
+  const seen = host(on, argv => (argv[0] === 'curl' ? sse({ id: 6, room: 'main', from: 'bob', text: long, ts: 1 }, { id: 7, room: 'main', from: 'bob', text: '[status] asked: x\nlatest: y', ts: 2 }) : PASSING))
+  relayHub(on)
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__hstack__${e.name}` } }) as never)
+  await begin($, seen)
+  await $.command.run({ ...COMMAND, args: 'team join http://10.0.0.2:8790 s3cret-Key main' })
+  await seen.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const all = await texts(ui)
+  const lines = all.filter(t => t.startsWith('Repo survey') || /^word( word)*…?$/.test(t))
+  expect(lines.length).toBe(3)
+  expect(lines[0]?.startsWith('Repo survey for the papers:')).toBe(true)
+  expect(lines[2]?.endsWith('…')).toBe(true)
+  expect(all.some(t => t.includes('END') || t.includes('**') || t.includes('[status]'))).toBe(false)
+  await ui.unmount()
 })
 
 test('/hstack team join with nothing saved and nothing given says how, and touches nothing', async ($, on) => {

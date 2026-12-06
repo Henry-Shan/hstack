@@ -1735,7 +1735,7 @@ export const register: Register = on => {
     // Started now and waited for later, so the voice's rows add no wait of their own to the drawing.
     // Sized to the column the rows stand in: the rail, with the whole window.
     const voicing = voiceRows($, table, isTerminal, RAIL)
-    const teaming = teamRow($, table, isTerminal)
+    const teaming = teamRow($, table, isTerminal, RAIL)
     const r = await read($, run)
     const paused = await read($, isPaused)
     const claudes = await read($, live)

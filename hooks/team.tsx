@@ -34,6 +34,17 @@ let secretHeld: string | undefined
 const STATUS = '[status] '
 /** Each teammate's latest status, and the newest of them already handed to Claude. */
 let statuses = new Map<string, { id: number; asked: string; did: string }>()
+/** The room's conversation — what its sessions sent each other, this one's included — oldest first; the same in every session. */
+let feed: Message[] = []
+const FEED_KEPT = 50
+/** What the pane shows of it: the last few messages, each at most a few lines. */
+const FEED_SHOWN = 6
+const LINES_PER_MESSAGE = 3
+
+function addToFeed(m: Message): void {
+  if (m.text.startsWith(STATUS) || feed.some(f => f.id === m.id)) return
+  feed = [...feed, m].sort((a, b) => a.id - b.id).slice(-FEED_KEPT)
+}
 let attachedUpTo = 0
 /** What the person last asked this session, for its own status. */
 let lastAsked = ''
@@ -175,6 +186,46 @@ const oneLine = (text: string, max: number): string => {
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat
 }
 
+/** A message as plain words: markdown's marks and tables' bars gone, one paragraph. */
+const plain = (text: string): string =>
+  text
+    .replace(/```[\s\S]*?```/g, ' [code] ')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/[*_`#>|]+/g, ' ')
+    .replace(/-{3,}/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+
+/** Words broken into lines of at most `width`, no more than `most` of them; the last ends in … where text was left out. */
+function wrapLines(text: string, width: number, most: number): string[] {
+  const lines: string[] = []
+  let line = ''
+  const words = text.split(' ')
+  for (let i = 0; i < words.length; i++) {
+    let word = words[i] as string
+    while (word.length > width) {
+      if (line !== '') {
+        lines.push(line)
+        line = ''
+      }
+      lines.push(word.slice(0, width))
+      word = word.slice(width)
+    }
+    if (line === '') line = word
+    else if (line.length + 1 + word.length <= width) line += ` ${word}`
+    else {
+      lines.push(line)
+      line = word
+    }
+  }
+  if (line !== '') lines.push(line)
+  if (lines.length <= most) return lines
+  const kept = lines.slice(0, most)
+  const last = kept[most - 1] as string
+  kept[most - 1] = `${last.length >= width ? last.slice(0, width - 1) : last}…`
+  return kept
+}
+
 /** As this session's turn ends: what it was asked and what it said, for the room. */
 export async function postStatus($: Engine, answer: string): Promise<void> {
   try {
@@ -200,6 +251,7 @@ function teamContext(room: string, peers: readonly string[]): string | null {
 }
 
 async function deliver($: Engine, c: Config, m: Message): Promise<void> {
+  addToFeed(m)
   if (m.from !== c.name && keepStatus(m)) {
     // A status is background: kept for the next prompt and the pane, never a turn of its own.
     await settle($, () => update($, team, t => ({ ...t, lastId: Math.max(t.lastId, m.id) })))
@@ -323,7 +375,11 @@ async function join($: Engine, c: Config): Promise<string> {
     const lastId = recent.at(-1)?.id ?? 0
     statuses = new Map()
     attachedUpTo = 0
-    for (const m of recent) if (m.from !== c.name) keepStatus(m)
+    feed = []
+    for (const m of recent) {
+      if (m.from !== c.name) keepStatus(m)
+      addToFeed(m)
+    }
     secretHeld = c.secret
     await settle($, () => update($, team, () => ({ isOn: true, url: c.url, room: c.room, name: c.name, peers: [], lastId })))
   } catch (err) {
@@ -525,7 +581,7 @@ async function press($: Engine, what: 'host' | 'join' | 'invite' | 'leave'): Pro
   }
 }
 
-export async function teamRow($: Engine, table: Table, isTerminal: boolean): Promise<{ rows: RenderChildren; count: number } | null> {
+export async function teamRow($: Engine, table: Table, isTerminal: boolean, across: number): Promise<{ rows: RenderChildren; count: number } | null> {
   const t = await read($, team)
   const { Box, Button, Text } = table
   const button = (key: string, label: string, what: Parameters<typeof press>[1]) => (
@@ -534,6 +590,12 @@ export async function teamRow($: Engine, table: Table, isTerminal: boolean): Pro
     </Button>
   )
   const others = t.isOn ? t.peers : []
+  // The room's last messages, each as many lines as it needs up to a few, under one rule.
+  const inner = Math.max(20, across - (isTerminal ? 1 : 0) - 4)
+  const recent = t.isOn ? feed.slice(-FEED_SHOWN) : []
+  const nameWidth = Math.min(12, Math.max(4, ...recent.map(m => m.from.length)))
+  const textWidth = Math.max(10, inner - nameWidth - 1)
+  const shown = recent.map(m => ({ id: m.id, from: m.from, lines: wrapLines(plain(m.text), textWidth, LINES_PER_MESSAGE) }))
   // Its own box: this session's name and the buttons, then everyone else, a line each.
   return {
     rows: (
@@ -569,10 +631,36 @@ export async function teamRow($: Engine, table: Table, isTerminal: boolean): Pro
             </Box>
           </Box>
         ))}
+        {t.isOn && (
+          <Box key="team-rule">
+            <Text dimColor>{'─'.repeat(inner)}</Text>
+          </Box>
+        )}
+        {t.isOn && shown.length === 0 && (
+          <Box key="team-quiet">
+            <Text dimColor>no messages yet — they appear here as the room talks</Text>
+          </Box>
+        )}
+        {shown.map(m => (
+          <Box key={`team-msg-${m.id}`} flexDirection="row" gap={1}>
+            <Box width={nameWidth} flexShrink={0}>
+              <Text bold color={m.from === t.name ? 'claude' : 'success'}>
+                {m.from}
+              </Text>
+            </Box>
+            <Box flexDirection="column" flexGrow={1}>
+              {m.lines.map((l, i) => (
+                <Text key={`l${i}`} dimColor={m.from === t.name}>
+                  {l}
+                </Text>
+              ))}
+            </Box>
+          </Box>
+        ))}
       </Box>
     ),
-    // The space above, the two edges, the name's line, and one for each other (or for nobody).
-    count: 4 + (t.isOn ? Math.max(1, others.length) : 0),
+    // The space above, the two edges, the name's line, one for each other (or for nobody), the rule, and the conversation.
+    count: 4 + (t.isOn ? Math.max(1, others.length) + 1 + Math.max(1, shown.reduce((n, m) => n + m.lines.length, 0)) : 0),
   }
 }
 
@@ -583,6 +671,7 @@ export const registerTeam = (on: Parameters<Register>[0]): void => {
   listening = undefined
   secretHeld = undefined
   statuses = new Map()
+  feed = []
   attachedUpTo = 0
   lastAsked = ''
   roll = undefined
