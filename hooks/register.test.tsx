@@ -1784,7 +1784,7 @@ test('a plan cuts work into pieces: the ones nobody holds are handed to every te
   await seen.settle()
   await $.prompt.submit({ text: 'what can I take?' } as never)
   const first = submitted.at(-1)?.context.join('\n') ?? ''
-  expect(first).toContain("Open pieces, claimed by nobody (take one with brain_claim):\n- reset email template (email/reset.html) — from bob's plan: Password reset\n- reset page UI (web/reset.tsx) — from bob's plan: Password reset")
+  expect(first).toContain("Open pieces, claimed by nobody, ready to take (brain_claim):\n- reset email template (email/reset.html) — from bob's plan: Password reset\n- reset page UI (web/reset.tsx) — from bob's plan: Password reset")
   expect(first).not.toContain('- reset API endpoint')
   // Taking one: the next prompt hands the pieces still open, and only those.
   expect(JSON.stringify(await $.tool.call({ tool: 'mcp__hstack__brain_claim', what: 'reset email template', files: ['email/reset.html'] } as never))).toContain('Claimed')
@@ -1800,6 +1800,39 @@ test('a plan cuts work into pieces: the ones nobody holds are handed to every te
   await ui.unmount()
   // This session's own plan, posted.
   expect(JSON.stringify(await $.tool.call({ tool: 'mcp__hstack__brain_plan', goal: 'Docs', pieces: [{ what: 'API docs' }, 'changelog'] } as never))).toContain('Plan posted: 2 pieces for \\"Docs\\"')
+})
+
+test('a plan piece that waits on another is handed as waiting, then as ready once the piece it needs is finished; claiming it early says what it waits on', async ($, on) => {
+  const plan = { goal: 'Formatters', pieces: [{ what: 'splitWords helper', files: ['text.js'] }, { what: 'kebabCase formatter', files: ['text.js'], after: ['splitWords helper'] }] }
+  const before = { repo: 'github.com/acme/app', plan }
+  const after = { ...before, done: [{ what: 'splitWords helper', branch: 'splitwords', head: 'abc1234', at: 1 }] }
+  let streams = 0
+  const seen = host(on, argv => (argv[0] === 'curl' ? (++streams === 1 ? sse({ id: 6, room: 'main', from: 'bob', text: `[brain] ${JSON.stringify(before)}`, ts: 1 }) : sse({ id: 9, room: 'main', from: 'bob', text: `[brain] ${JSON.stringify(after)}`, ts: 2 })) : PASSING))
+  relayHub(on)
+  const submitted: { context: readonly string[] }[] = []
+  on('prompt.submit', (_, e) => {
+    submitted.push({ context: e.context ?? [] })
+    return { text: e.text }
+  })
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__hstack__${e.name}` } }) as never)
+  await begin($, seen)
+  await $.command.run({ ...COMMAND, args: 'team join http://10.0.0.2:8790 s3cret-Key main' })
+  await seen.settle()
+  await $.prompt.submit({ text: 'what can I take?' } as never)
+  const first = submitted.at(-1)?.context.join('\n') ?? ''
+  expect(first).toContain('ready to take (brain_claim):\n- splitWords helper (text.js)')
+  expect(first).toContain("still waiting on others to finish (take one only to build on their branch):\n- kebabCase formatter (text.js) — from bob's plan: Formatters — waits on: splitWords helper")
+  // Claimed while it still waits: taken, with what it waits on said.
+  const early = JSON.stringify(await $.tool.call({ tool: 'mcp__hstack__brain_claim', what: 'kebabCase formatter', files: ['text.js'] } as never))
+  expect(early).toContain('it waits on splitWords helper, not finished yet')
+  await $.tool.call({ tool: 'mcp__hstack__brain_release', what: 'kebabCase formatter', outcome: 'dropped' } as never)
+  // bob finishes splitWords: the waiting piece is handed again, ready now.
+  await seen.advance(1500)
+  await seen.settle()
+  await $.prompt.submit({ text: 'and now?' } as never)
+  const second = submitted.at(-1)?.context.join('\n') ?? ''
+  expect(second).toContain('ready to take (brain_claim):\n- kebabCase formatter (text.js)')
+  expect(second).not.toContain('waits on: splitWords helper')
 })
 
 test('a claim that lapsed blocks nobody, and two claims on the same work: the earlier one stands and the later one is told to give way', async ($, on) => {

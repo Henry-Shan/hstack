@@ -79,7 +79,7 @@ export type Card = {
   /** The last time it merged branches together and ran the checks on the result. */
   merged: { branches: string[]; ok: boolean; conflict: string; failed: string[]; at: number } | null
   /** Work bigger than one session, cut into pieces for the team to claim: the goal, and each piece with its files. */
-  plan: { goal: string; pieces: { what: string; files: string[] }[] } | null
+  plan: { goal: string; pieces: { what: string; files: string[]; after?: string[] }[] } | null
   /** When the card was published. */
   at: number
 }
@@ -411,13 +411,15 @@ function sharedFiles(a: { files: string[] }, b: { files: string[] }): string[] {
 const liveClaims = (k: Card, now = Date.now()) => (k.claims ?? []).filter(c => c.until > now)
 
 /** Every piece of every plan in the room, and who has it: claimed, finished, or open for the taking. */
-function planPieces(cardsHere: [string, Card][]): { owner: string; goal: string; what: string; files: string[]; takenBy: string; finishedBy: string }[] {
-  const out: { owner: string; goal: string; what: string; files: string[]; takenBy: string; finishedBy: string }[] = []
+function planPieces(cardsHere: [string, Card][]): { owner: string; goal: string; what: string; files: string[]; takenBy: string; finishedBy: string; waitsOn: string[] }[] {
+  const out: { owner: string; goal: string; what: string; files: string[]; takenBy: string; finishedBy: string; waitsOn: string[] }[] = []
+  const finished = (what: string) => cardsHere.find(([, other]) => (other.done ?? []).some(d => sameWork(d.what, what)))?.[0] ?? ''
   for (const [owner, k] of cardsHere) {
     for (const piece of k.plan?.pieces ?? []) {
       const takenBy = cardsHere.find(([, other]) => liveClaims(other).some(c => sameWork(piece.what, c.what)))?.[0] ?? ''
-      const finishedBy = cardsHere.find(([, other]) => (other.done ?? []).some(d => sameWork(d.what, piece.what)))?.[0] ?? ''
-      out.push({ owner, goal: k.plan?.goal ?? '', what: piece.what, files: piece.files, takenBy, finishedBy })
+      // The pieces it needs finished first, and not finished yet.
+      const waitsOn = (piece.after ?? []).filter(dep => finished(dep) === '')
+      out.push({ owner, goal: k.plan?.goal ?? '', what: piece.what, files: piece.files, takenBy, finishedBy: finished(piece.what), waitsOn })
     }
   }
   return out
@@ -484,7 +486,7 @@ function rules(room: string, name: string): string {
     "- On a repository a teammate also works on, each feature gets its own git worktree and branch before you edit (`git worktree add ../<repo>-<feature> -b <feature>`, or the EnterWorktree tool), and you give its path to brain_update (`worktree`), so your card shows the branch and files you really work on. Never edit in a worktree another session uses.",
     "- Before you start, read the cards: where a teammate already has your goal or your files, don't do it twice. Tell your user, and take another piece or build on theirs.",
     '- Keep your own card true with brain_update: when your goal changes, when you start on a new area, when you decide something others must match (an interface, a name, a schema, a convention), when you need something from a teammate (`@name`), and when you finish. Say what a teammate needs to know, not each step: hstack adds your branch and changed files itself.',
-    '- Work bigger than one session: cut it into pieces with brain_plan — each small enough for one session, with the files it touches — and claim the first yourself. Open pieces of any plan are handed to every teammate; take one by claiming it.',
+    '- Work bigger than one session: cut it into pieces with brain_plan — each small enough for one session, with the files it touches and the pieces it needs finished first (after) — and claim the first yourself. Open pieces of any plan are handed to every teammate, ready ones apart from those still waiting; take one by claiming it.',
     '- Before you start a piece of work, claim it with brain_claim (what, and the files or folders it will touch). The same work already claimed is refused: take another piece, or build on theirs. Pieces that share files are fine: keep to yours, in your own worktree. Your claim holds while you keep working and lapses after 30 quiet minutes. When the piece is finished, brain_release it as done (it goes on your card, with branch and commit, for others to build on); when you give it up, release it as dropped, with why.',
     "- Working close to a teammate (the same files, or an interface you share): follow the decisions on their card, and put yours on yours. Put an approach that failed in deadEnds, with why, so nobody tries it again.",
     '- Before you call work on a shared repository finished, run brain_merge_check: your branch merged with your teammates\' branches in a scratch worktree, and every check run on the result. Separate branches that each pass can still fail together. Where they conflict, whoever finished second rebases onto the other\'s branch, keeps both changes, re-runs the checks and commits — the fix lives on a branch, never only in a scratch copy.',
@@ -505,9 +507,14 @@ function brainContext(room: string, name: string, peers: readonly string[]): str
   // Plans: the pieces nobody holds or has finished, handed again whenever that changes.
   const here: [string, Card][] = [[name, mine], ...[...cards.entries()].filter(([who]) => peers.includes(who)).map(([who, k]): [string, Card] => [who, k.card])]
   const open = planPieces(here).filter(p => p.takenBy === '' && p.finishedBy === '')
-  const offered = open.map(p => `- ${p.what}${p.files.length ? ` (${p.files.join(', ')})` : ''} — from ${p.owner === name ? 'your' : `${p.owner}'s`} plan: ${p.goal}`).join('\n')
+  const line = (p: (typeof open)[number]) => `- ${p.what}${p.files.length ? ` (${p.files.join(', ')})` : ''} — from ${p.owner === name ? 'your' : `${p.owner}'s`} plan: ${p.goal}${p.waitsOn.length ? ` — waits on: ${p.waitsOn.join(', ')}` : ''}`
+  const ready = open.filter(p => p.waitsOn.length === 0)
+  const waiting = open.filter(p => p.waitsOn.length > 0)
+  // Handed again when it changes — a piece whose dependency is finished moves from waiting to ready.
+  const offered = [...ready, ...waiting].map(line).join('\n')
   if (offered !== offeredOpen) {
-    if (offered !== '') parts.push(`Open pieces, claimed by nobody (take one with brain_claim):\n${offered}`)
+    if (ready.length) parts.push(`Open pieces, claimed by nobody, ready to take (brain_claim):\n${ready.map(line).join('\n')}`)
+    if (waiting.length) parts.push(`Open pieces still waiting on others to finish (take one only to build on their branch):\n${waiting.map(line).join('\n')}`)
     offeredOpen = offered
   }
   if (notes.length > 0) parts.push(`Said in the room by a session on an older hstack:\n${notes.map(m => `- ${m.from}: ${oneLine(m.text, 600)}`).join('\n')}`)
@@ -650,7 +657,7 @@ async function addTools($: Engine): Promise<void> {
           pieces: {
             type: 'array',
             description: 'The pieces, in the order they are best done.',
-            items: { type: 'object', properties: { what: text('The piece, in a few words.'), files: list('The files or folders it touches.') }, required: ['what'] },
+            items: { type: 'object', properties: { what: text('The piece, in a few words.'), files: list('The files or folders it touches.'), after: list('The pieces it needs finished first, by their words.') }, required: ['what'] },
           },
         },
         required: ['pieces'],
@@ -947,8 +954,9 @@ function cardLines(k: Card, width: number, isMine: boolean): { label: string; te
   if (k.plan && k.plan.pieces.length > 0) {
     const here: [string, Card][] = [...cards.entries()].map(([who, x]): [string, Card] => [who, x.card])
     const pieces = planPieces([['(you)', mine], ...here]).filter(p => p.goal === k.plan?.goal && k.plan?.pieces.some(q => q.what === p.what))
-    const open = pieces.filter(p => p.takenBy === '' && p.finishedBy === '').length
-    field('plan', `${open} open of ${k.plan.pieces.length} · ${k.plan.goal}`, 1)
+    const open = pieces.filter(p => p.takenBy === '' && p.finishedBy === '')
+    const waiting = open.filter(p => p.waitsOn.length > 0).length
+    field('plan', `${open.length} open of ${k.plan.pieces.length}${waiting ? ` (${waiting} waiting)` : ''} · ${k.plan.goal}`, 1)
   }
   for (const c of liveClaims(k)) field('taking', `${c.what}${c.files.length ? ` · ${c.files.join(', ')}` : ''}`, 1)
   for (const d of (k.done ?? []).slice(0, 2)) field('finished', `${d.what}${d.branch ? ` · ${d.branch}` : ''}`, 1, 'dim')
@@ -1100,10 +1108,14 @@ export const registerTeam = (on: Parameters<Register>[0]): void => {
     if (which === 'plan') {
       const raw = Array.isArray(input.pieces) ? (input.pieces as unknown[]) : []
       const pieces = raw
-        .map(p => (typeof p === 'string' ? { what: p } : (p as { what?: unknown; files?: unknown })))
+        .map(p => (typeof p === 'string' ? { what: p } : (p as { what?: unknown; files?: unknown; after?: unknown })))
         .filter(p => typeof p?.what === 'string' && (p.what as string).trim() !== '')
         .slice(0, 12)
-        .map(p => ({ what: oneLine(p.what as string, 200), files: Array.isArray(p.files) ? (p.files as unknown[]).filter((f): f is string => typeof f === 'string' && f.trim() !== '').slice(0, 10) : [] }))
+        .map(p => ({
+          what: oneLine(p.what as string, 200),
+          files: Array.isArray(p.files) ? (p.files as unknown[]).filter((f): f is string => typeof f === 'string' && f.trim() !== '').slice(0, 10) : [],
+          after: Array.isArray((p as { after?: unknown }).after) ? ((p as { after: unknown[] }).after).filter((f): f is string => typeof f === 'string' && f.trim() !== '').slice(0, 5).map(f => oneLine(f, 200)) : [],
+        }))
       const goal = typeof input.goal === 'string' ? oneLine(input.goal, 300) : (mine.plan?.goal ?? '')
       try {
         await publish($, { plan: pieces.length > 0 ? { goal, pieces } : null })
@@ -1132,6 +1144,10 @@ export const registerTeam = (on: Parameters<Register>[0]): void => {
           if (finished) return say(`${who} already finished "${finished.what}"${finished.branch ? ` on branch ${finished.branch}${finished.head ? ` at ${finished.head}` : ''}` : ''}. Build on it instead of doing it again.`, true)
         }
       }
+      // A piece that waits on others still unfinished: taken, with what it waits on said.
+      const here: [string, Card][] = [[t.name, mine], ...peers.map((who): [string, Card] => [who, cards.get(who)?.card ?? BLANK])]
+      const piece = planPieces(here).find(p => sameWork(p.what, what))
+      if (piece && piece.waitsOn.length > 0) heads.push(`it waits on ${piece.waitsOn.join(', ')}, not finished yet — build on that branch, or take a piece that is ready`)
       const held = liveClaims(mine, now).filter(c => !sameWork(c.what, what))
       if (held.length >= MOST_CLAIMS) return say(`You already hold ${held.length} claims (${held.map(c => c.what).join('; ')}): release one before you take another.`, true)
       const claim: Claim = { id: `${t.name}-${now.toString(36)}`, what, files, since: now, until: now + CLAIM_MS }

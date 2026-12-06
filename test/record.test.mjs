@@ -443,6 +443,26 @@ test('every session is recorded — one hstack is not on in too: no gate, nothin
   assert.match(run(['record', 'on']).stdout, /Recording every session/);
 });
 
+test('files the person edits between turns — what Claude left, changed by nobody else — count as a correction, whatever the words say', () => {
+  const own = tmp('hstack-own-');
+  const env = { ...process.env, HSTACK_HOME: own };
+  const root = repo({ 'a.txt': 'a\n' });
+  const run = (args, input) => spawnSync(process.execPath, [BIN, ...args], { cwd: root, encoding: 'utf8', input: JSON.stringify(input), env });
+  const transcript = join(tmp('hstack-t-'), 't.jsonl');
+  writeFileSync(transcript, '');
+  run(['snapshot'], { session_id: 'h1', cwd: root, prompt: 'rewrite a.txt', transcript_path: transcript });
+  write(root, { 'a.txt': 'rewritten by Claude\n' });
+  run(['gate'], { session_id: 'h1', cwd: root, transcript_path: transcript, last_assistant_message: 'Done — a.txt is rewritten.', stop_hook_active: false });
+  // The person fixes it by hand, then says something that reads as a new request.
+  write(root, { 'a.txt': 'rewritten, properly\n' });
+  run(['snapshot'], { session_id: 'h1', cwd: root, prompt: 'ok, now the readme', transcript_path: transcript });
+  const prompt = readFileSync(join(own, 'record', 'h1.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).at(-1);
+  assert.deepEqual(prompt.humanEdited, ['a.txt']);
+  const s = JSON.parse(spawnSync(process.execPath, [BIN, 'stats', '--json'], { cwd: root, encoding: 'utf8', env }).stdout);
+  assert.equal(s.rejectedDone, 1, 'the claim of finished was corrected by hand');
+  assert.equal(s.interventions.humanEdits, 1);
+});
+
 test('`hstack ab` runs the task in its own throwaway clone per run, under each gate mode, with hstack on for each session, and marks every run done as it stands', async () => {
   const { abRun } = await import('../lib/ab.mjs');
   const own = tmp('hstack-own-');
