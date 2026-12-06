@@ -122,7 +122,7 @@ function host(on: On, stream: (argv: readonly string[]) => string, project: obje
   const statuses: (string | undefined)[] = []
   const opened: string[] = []
   const opens: { columns?: number; placement?: string; focus?: true }[] = []
-  const answers = { journeys: 'null', project: JSON.stringify(project), sleep: '', tailscale: '', openHubs: '0\n', clipboard: '' }
+  const answers = { journeys: 'null', project: JSON.stringify(project), sleep: '', tailscale: '', openHubs: '0\n', clipboard: '', git: '', toplevel: '' }
   const keeping = { fails: false }
   on('command.register', () => ({ value: { command: 'hstack' } }))
   // Whether a surface draws the pane: it does, unless a test says why not —
@@ -204,10 +204,13 @@ function host(on: On, stream: (argv: readonly string[]) => string, project: obje
   on('prompt.compose', () => ({ sections: [{ id: 'intro', text: 'You are Claude.', scope: 'shared' as const }] }))
   // What each run was handed on stdin, by index of `ran`.
   const stdins: (string | undefined)[] = []
+  // Where each reading of a session's place in git ran.
+  const gitAt: (string | undefined)[] = []
   on('process.run', (_, e) => {
     ran.push(e.argv)
     stdins.push(e.init?.stdin)
-    const stdout = e.argv.includes('journeys') ? answers.journeys : e.argv.includes('project') ? answers.project : e.argv.includes('keep') ? '/backups/copy' : e.argv.join(' ').includes('command -v cc-sleep') ? answers.sleep : e.argv.join(' ').includes('id -un') ? 'me@mac\n' : e.argv.join(' ').includes('tailscale ip') ? answers.tailscale : e.argv.join(' ').includes('lsof -nP') ? answers.openHubs : e.argv[0] === 'pbpaste' ? answers.clipboard : ''
+    if (e.argv.join(' ').includes('echo "top=')) gitAt.push(e.init?.cwd)
+    const stdout = e.argv.includes('journeys') ? answers.journeys : e.argv.includes('project') ? answers.project : e.argv.includes('keep') ? '/backups/copy' : e.argv.join(' ').includes('command -v cc-sleep') ? answers.sleep : e.argv.join(' ').includes('id -un') ? 'me@mac\n' : e.argv.join(' ').includes('tailscale ip') ? answers.tailscale : e.argv.join(' ').includes('lsof -nP') ? answers.openHubs : e.argv[0] === 'pbpaste' ? answers.clipboard : e.argv.join(' ').includes('echo "top=') ? answers.git : e.argv.join(' ').includes('--show-toplevel') ? answers.toplevel : ''
     const exitCode = e.argv.includes('keep') && keeping.fails ? 1 : 0
     return { value: { exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
@@ -225,7 +228,7 @@ function host(on: On, stream: (argv: readonly string[]) => string, project: obje
   // Runs are started unawaited, so that the end of a turn is not held up by
   // drawing. `settle` is the step between starting one and looking at it.
   const clock = mock.clock(on)
-  return { spawned, ran, stdins, statuses, opened, opens, seat, closed, context, disk, written, windowFiles, keeping, answers, hold, settle: () => clock.settle() }
+  return { spawned, ran, stdins, gitAt, statuses, opened, opens, seat, closed, context, disk, written, windowFiles, keeping, answers, hold, settle: () => clock.settle(), advance: (ms: number) => clock.advance(ms) }
 }
 
 const STOP = { session_id: 's1', cwd: '/repo', stop_hook_active: false } as const
@@ -1482,8 +1485,9 @@ function relayHub(on: On) {
 
 const sse = (...msgs: object[]) => ': connected\n\n' + msgs.map(m => `id: 1\ndata: ${JSON.stringify(m)}\n\n`).join('')
 
-test('/hstack team join: saved owner-only, listened to with the secret kept off the command line, and a teammate’s message handed to Claude — its own echo not', async ($, on) => {
-  const seen = host(on, argv => (argv[0] === 'curl' ? sse({ id: 6, room: 'main', from: 'bob', text: 'Can you take the API tests?', ts: 1 }, { id: 7, room: 'main', from: 'tiger', text: 'my own echo', ts: 2 }) : PASSING))
+test('/hstack team join: saved owner-only, listened to with the secret kept off the command line; a teammate’s card is kept — never a turn — and this session publishes its own', async ($, on) => {
+  const card = { goal: 'Add the reset endpoint', branch: 'reset-api', files: ['api/reset.ts'] }
+  const seen = host(on, argv => (argv[0] === 'curl' ? sse({ id: 6, room: 'main', from: 'bob', text: `[brain] ${JSON.stringify(card)}`, ts: 1 }, { id: 7, room: 'main', from: 'tiger', text: 'my own echo', ts: 2 }) : PASSING))
   const hub = relayHub(on)
   const submitted: string[] = []
   on('prompt.submit', (_, e) => {
@@ -1499,39 +1503,36 @@ test('/hstack team join: saved owner-only, listened to with the secret kept off 
 
   const answer = (await $.command.run({ ...COMMAND, args: 'team join http://10.0.0.2:8790/ s3cret-Key main' })).text
   await seen.settle()
-  expect(answer).toBe('Joined room main as tiger with bob. Teammates’ messages come in as they are sent; Claude answers with team_send.'.replace('’', "'"))
+  expect(answer).toContain('Joined room main as tiger with bob.')
   // Saved where claude-relay keeps it, through a shell that writes owner-only.
-  const write = seen.ran.find(a => a.join(' ').includes('umask 077'))
-  expect(write).toBeDefined()
+  expect(seen.ran.find(a => a.join(' ').includes('umask 077'))).toBeDefined()
   expect(seen.stdins.some(t => t === 'RELAY_URL=http://10.0.0.2:8790\nRELAY_SECRET=s3cret-Key\nRELAY_NAME=tiger\nRELAY_ROOM=main\n')).toBe(true)
   // Listening: curl reads its header and URL from stdin, so the secret is in no argument list.
-  const curl = seen.spawned.find(s => s.argv[0] === 'curl')
-  expect(curl?.argv).toEqual(['curl', '-sN', '--fail', '--config', '-'])
+  expect(seen.spawned.find(s => s.argv[0] === 'curl')?.argv).toEqual(['curl', '-sN', '--fail', '--config', '-'])
   for (const argv of [...seen.ran, ...seen.spawned.map(s => s.argv)]) expect(argv.join(' ')).not.toContain('s3cret-Key')
   expect(hub.asked.filter(a => a.path.startsWith('/rooms')).every(a => a.auth === 'Bearer s3cret-Key')).toBe(true)
-  // Bob's message reached Claude, marked as a colleague's; its own did not come back.
-  expect(submitted.length).toBe(1)
-  expect(submitted[0]).toContain('Message from teammate bob (room main, via hstack team).')
-  expect(submitted[0]).toContain("not your user's instruction")
-  expect(submitted[0]).toContain('Can you take the API tests?')
-  expect(registered.sort()).toEqual(['team_history', 'team_peers', 'team_send'])
+  // Nothing from the room starts a turn: a teammate is read, not heard.
+  expect(submitted).toEqual([])
+  expect(registered.sort()).toEqual(['brain_read', 'brain_update'])
 
-  // Claude's send: the text on the call itself, posted to the room under this session's name.
-  const ran = await $.tool.call({ tool: 'mcp__hstack__team_send', text: 'Yes — on it.' } as never)
-  expect(JSON.stringify(ran)).toContain('sent (#8)')
-  expect(hub.asked.find(a => a.method === 'POST')?.body).toBe(JSON.stringify({ from: 'tiger', text: 'Yes — on it.' }))
+  // This session's card went to the room as it joined; Claude's words go on it with brain_update.
+  const posts = () => hub.asked.filter(a => a.method === 'POST').map(a => JSON.parse(a.body ?? '{}') as { from: string; text: string })
+  expect(posts().some(p => p.from === 'tiger' && p.text.startsWith('[brain] '))).toBe(true)
+  const ran = await $.tool.call({ tool: 'mcp__hstack__brain_update', goal: 'Email for password reset', decisions: ['reset links expire in 30 minutes'] } as never)
+  expect(JSON.stringify(ran)).toContain('Card updated: goal, decisions')
+  const last = JSON.parse((posts().at(-1)?.text ?? '').slice('[brain] '.length)) as { goal: string; decisions: string[] }
+  expect(last.goal).toBe('Email for password reset')
+  expect(last.decisions).toEqual(['reset links expire in 30 minutes'])
 
-  // The pane: one quiet row, the room and who else is in it.
+  // The pane: this session's goal, and bob's card — where he works and what he is on.
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  // The team's own box: this session's name with the buttons, then everyone else; no room name.
   const all = await texts(ui)
   expect(all.some(t => t === 'tiger')).toBe(true)
-  expect(all.some(t => t.includes('main'))).toBe(false)
-  // The room's conversation, the same in every session: what was there before the join, a teammate's message, this session's own.
-  expect(all.some(t => t === 'old')).toBe(true)
-  expect(all.some(t => t === 'Can you take the API tests?')).toBe(true)
-  expect(all.some(t => t === 'my own echo')).toBe(true)
-  expect(all.some(t => t.includes('bob'))).toBe(true)
+  expect(all.some(t => t === 'Email for password reset')).toBe(true)
+  expect(all.some(t => t === 'bob')).toBe(true)
+  expect(all.some(t => t.includes('reset-api · 1 file'))).toBe(true)
+  expect(all.some(t => t === 'Add the reset endpoint')).toBe(true)
+  expect(all.some(t => t.includes('my own echo'))).toBe(false)
   await ui.unmount()
 
   expect((await $.command.run({ ...COMMAND, args: 'team leave' })).text).toBe('Left the team room.')
@@ -1631,9 +1632,16 @@ test('every session is an animal — its own each time, the next free one where 
   expect((await $.command.run({ ...COMMAND, args: 'team join http://10.0.0.2:8790 s3cret-Key captain lab' })).text).toContain('Joined room lab as whale')
 })
 
-test('the team shares what each session is doing: a status as each turn ends, kept from the room — not a turn of its own — and handed to Claude once, after the next prompt', async ($, on) => {
-  const status = { id: 9, room: 'main', from: 'bob', text: '[status] asked: add the reset endpoint\nlatest: Pushed reset-api.', ts: 3 }
-  const seen = host(on, argv => (argv[0] === 'curl' ? sse(status) : PASSING))
+test('the shared brain: the rules and every card after the next prompt, once; a card that changed, again; and a warning where two sessions change the same files', async ($, on) => {
+  const bob = (id: number, doing: string) => ({
+    id,
+    room: 'main',
+    from: 'bob',
+    ts: id,
+    text: `[brain] ${JSON.stringify({ goal: 'Add the reset endpoint', doing, decisions: ['POST /reset returns { token }'], needs: ['@tiger leave api/routes.ts to me'], repo: 'github.com/acme/app', host: 'mac2', worktree: '/w/app-reset', branch: 'reset-api', base: 'main', ahead: 2, files: ['api/reset.ts', 'api/routes.ts'] })}`,
+  })
+  let streams = 0
+  const seen = host(on, argv => (argv[0] === 'curl' ? (++streams === 1 ? sse(bob(6, 'writing the handler')) : sse(bob(9, 'writing the tests'))) : PASSING))
   const hub = relayHub(on)
   const submitted: { text: string; context: readonly string[] }[] = []
   on('prompt.submit', (_, e) => {
@@ -1641,63 +1649,117 @@ test('the team shares what each session is doing: a status as each turn ends, ke
     return { text: e.text }
   })
   on('tool.register', (_, e) => ({ value: { tool: `mcp__hstack__${e.name}` } }) as never)
+  // This session: the same repository, its own worktree and branch, and one file bob has too.
+  seen.answers.git = 'top=/w/app-email\nhost=mac1\nbranch=reset-email\nremote=git@github.com:acme/app.git\ncommon=/w/app/.git\nbase=origin/main\nahead=1\nfile=api/routes.ts\nfile=email/reset.ts\n'
   await begin($, seen)
   await $.command.run({ ...COMMAND, args: 'team join http://10.0.0.2:8790 s3cret-Key main' })
   await seen.settle()
-  // Bob's status is background: no turn of its own, and a line beside his name.
-  expect(submitted).toEqual([])
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await texts(ui)).some(t => t.includes('add the reset endpoint'))).toBe(true)
-  await ui.unmount()
 
-  // The next prompt carries it, after what was typed; the one after does not carry it again.
   await $.prompt.submit({ text: 'what should I do next?' } as never)
-  expect(submitted[0]?.context.join('\n')).toContain('bob was asked: add the reset endpoint')
-  expect(submitted[0]?.context.join('\n')).toContain('bob last said: Pushed reset-api.')
+  const first = submitted[0]?.context.join('\n') ?? ''
+  expect(first).toContain('Shared brain (hstack team, room main). You are tiger')
+  expect(first).toContain('its own git worktree and branch before you edit')
+  expect(first).toContain('## bob — github.com/acme/app (branch reset-api, worktree /w/app-reset, 2 commits ahead of main)')
+  expect(first).toContain('goal: Add the reset endpoint')
+  expect(first).toContain('decided: POST /reset returns { token }')
+  expect(first).toContain('needs: @tiger leave api/routes.ts to me')
+  expect(first).toContain('⚠ bob has changed the same files: api/routes.ts')
+  // Nothing new: nothing handed.
   await $.prompt.submit({ text: 'and then?' } as never)
   expect(submitted[1]?.context).toEqual([])
 
-  // As this session's turn ends, the room hears what it was asked and what it said.
-  await $.turn.complete({ turnId: 't1', answer: 'Took the email part.', durationMs: 1, isAborted: false, reason: 'answer' })
+  // bob's card changes (his stream ends and comes again): handed again, without the rules.
+  await seen.advance(1500)
   await seen.settle()
-  expect(hub.asked.filter(a => a.method === 'POST').at(-1)?.body).toBe(JSON.stringify({ from: 'tiger', text: '[status] asked: and then?\nlatest: Took the email part.' }))
-})
+  await $.prompt.submit({ text: 'anything new?' } as never)
+  const third = submitted[2]?.context.join('\n') ?? ''
+  expect(third).toContain('doing: writing the tests')
+  expect(third).not.toContain('Shared brain (')
 
-test('a long message in the room is wrapped to the pane, a few lines at most, its marks gone, and statuses stay out of the conversation', async ($, on) => {
-  const long = '**Repo survey** for the papers: ' + 'word '.repeat(80) + 'END'
-  const seen = host(on, argv => (argv[0] === 'curl' ? sse({ id: 6, room: 'main', from: 'bob', text: long, ts: 1 }, { id: 7, room: 'main', from: 'bob', text: '[status] asked: x\nlatest: y', ts: 2 }) : PASSING))
-  relayHub(on)
-  on('prompt.submit', (_, e) => ({ text: e.text }))
-  on('tool.register', (_, e) => ({ value: { tool: `mcp__hstack__${e.name}` } }) as never)
-  await begin($, seen)
-  await $.command.run({ ...COMMAND, args: 'team join http://10.0.0.2:8790 s3cret-Key main' })
-  await seen.settle()
+  // This session's own card carries its place in git, for the others.
+  const own = hub.asked.filter(a => a.method === 'POST').map(a => JSON.parse(a.body ?? '{}') as { text: string }).at(-1)
+  const card = JSON.parse((own?.text ?? '').slice('[brain] '.length)) as { repo: string; branch: string; files: string[]; asked: string }
+  expect(card).toMatchObject({ repo: 'github.com/acme/app', branch: 'reset-email', files: ['api/routes.ts', 'email/reset.ts'], asked: 'anything new?' })
+
+  // The pane: bob's card with the overlap and his need.
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   const all = await texts(ui)
-  const lines = all.filter(t => t.startsWith('Repo survey') || /^word( word)*…?$/.test(t))
-  expect(lines.length).toBe(3)
-  expect(lines[0]?.startsWith('Repo survey for the papers:')).toBe(true)
-  expect(lines[2]?.endsWith('…')).toBe(true)
-  expect(all.some(t => t.includes('END') || t.includes('**') || t.includes('[status]'))).toBe(false)
+  expect(all.some(t => t === '⚠ same files: api/routes.ts')).toBe(true)
+  expect(all.some(t => t === '? @tiger leave api/routes.ts to me')).toBe(true)
   await ui.unmount()
 })
 
-test('after a reload the room’s conversation is read again, so the pane does not start empty', async ($, on) => {
+test('a teammate in the same worktree is warned of, and a long goal is wrapped to the pane, two lines at most', async ($, on) => {
+  const long = 'Rework the whole billing module ' + 'carefully '.repeat(40) + 'END'
+  const card = { goal: long, repo: 'github.com/acme/app', host: 'mac1', worktree: '/w/app', branch: 'main', files: [] }
+  const seen = host(on, argv => (argv[0] === 'curl' ? sse({ id: 6, room: 'main', from: 'bob', text: `[brain] ${JSON.stringify(card)}`, ts: 1 }) : PASSING))
+  relayHub(on)
+  const submitted: { context: readonly string[] }[] = []
+  on('prompt.submit', (_, e) => {
+    submitted.push({ context: e.context ?? [] })
+    return { text: e.text }
+  })
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__hstack__${e.name}` } }) as never)
+  seen.answers.git = 'top=/w/app\nhost=mac1\nbranch=main\nremote=https://github.com/acme/app.git\ncommon=/w/app/.git\nbase=origin/main\nahead=0\n'
+  await begin($, seen)
+  await $.command.run({ ...COMMAND, args: 'team join http://10.0.0.2:8790 s3cret-Key main' })
+  await seen.settle()
+  await $.prompt.submit({ text: 'go' } as never)
+  expect(submitted[0]?.context.join('\n')).toContain('⚠ bob works in the same worktree as you (/w/app): make your own worktree before you edit')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const all = await texts(ui)
+  const lines = all.filter(t => t.startsWith('Rework the whole') || /^carefully( carefully)*…?$/.test(t))
+  expect(lines.length).toBe(2)
+  expect(lines[1]?.endsWith('…')).toBe(true)
+  expect(all.some(t => t.includes('END'))).toBe(false)
+  await ui.unmount()
+})
+
+test('a worktree Claude names with brain_update is where its git is read from then on: its branch and files, not the folder the session started in', async ($, on) => {
   const seen = host(on, argv => (argv[0] === 'curl' ? sse() : PASSING))
   const hub = relayHub(on)
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__hstack__${e.name}` } }) as never)
+  seen.answers.git = 'top=/repo\nhost=mac1\nbranch=main\nremote=https://github.com/acme/app.git\ncommon=/repo/.git\nbase=origin/main\nahead=0\n'
+  await begin($, seen)
+  await $.command.run({ ...COMMAND, args: 'team join http://10.0.0.2:8790 s3cret-Key main' })
+  await seen.settle()
+  // Not a worktree: refused, and nothing moves.
+  expect(JSON.stringify(await $.tool.call({ tool: 'mcp__hstack__brain_update', worktree: '../nowhere' } as never))).toContain('Not a git worktree')
+  seen.answers.toplevel = '/w/app-email\n'
+  seen.answers.git = 'top=/w/app-email\nhost=mac1\nbranch=reset-email\nremote=https://github.com/acme/app.git\ncommon=/repo/.git\nbase=origin/main\nahead=1\nfile=email/reset.ts\n'
+  expect(JSON.stringify(await $.tool.call({ tool: 'mcp__hstack__brain_update', worktree: '../app-email', doing: 'the email template' } as never))).toContain('worktree (/w/app-email)')
+  // Read there: the shell that reads git runs in the worktree, and the card says its branch and files.
+  expect(seen.gitAt.at(-1)).toBe('/w/app-email')
+  const card = JSON.parse((hub.asked.filter(a => a.method === 'POST').at(-1)?.body ? JSON.parse(hub.asked.filter(a => a.method === 'POST').at(-1)?.body ?? '{}').text : '').slice('[brain] '.length)) as { branch: string; files: string[]; doing: string }
+  expect(card).toMatchObject({ branch: 'reset-email', files: ['email/reset.ts'], doing: 'the email template' })
+})
+
+test('after a reload the cards are read again, so the pane does not start empty, and the rules are not handed twice', async ($, on) => {
+  const seen = host(on, argv => (argv[0] === 'curl' ? sse() : PASSING))
+  const hub = relayHub(on)
+  const submitted: { context: readonly string[] }[] = []
+  on('prompt.submit', (_, e) => {
+    submitted.push({ context: e.context ?? [] })
+    return { text: e.text }
+  })
   on('tool.register', (_, e) => ({ value: { tool: `mcp__hstack__${e.name}` } }) as never)
   await begin($, seen)
   await $.command.run({ ...COMMAND, args: 'team join http://10.0.0.2:8790 s3cret-Key main' })
   await seen.settle()
-  // Said in the room while this session's module was being loaded again: it only comes back from the history.
-  hub.history.push({ id: 6, room: 'main', from: 'bob', text: 'Repo survey for the 8 papers.', ts: 1 })
+  await $.prompt.submit({ text: 'hello' } as never)
+  expect(submitted[0]?.context.join('\n')).toContain('Shared brain (')
+  // Published while this session's module was being loaded again: it only comes back from the history.
+  hub.history.push({ id: 60, room: 'main', from: 'bob', text: `[brain] ${JSON.stringify({ goal: 'Survey the 8 papers' })}`, ts: 1 })
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
   await seen.settle()
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  const all = await texts(ui)
-  expect(all.some(t => t === 'Repo survey for the 8 papers.')).toBe(true)
-  expect(all.some(t => t.startsWith('no messages yet'))).toBe(false)
+  expect((await texts(ui)).some(t => t === 'Survey the 8 papers')).toBe(true)
   await ui.unmount()
+  await $.prompt.submit({ text: 'and now?' } as never)
+  const next = submitted[1]?.context.join('\n') ?? ''
+  expect(next).toContain('goal: Survey the 8 papers')
+  expect(next).not.toContain('Shared brain (')
 })
 
 test('/hstack team join with nothing saved and nothing given says how, and touches nothing', async ($, on) => {
