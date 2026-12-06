@@ -262,16 +262,6 @@ function metricsLine(m: HstackMetrics | null): string {
   return `${verified} · ${m.falseDone}/${m.claims} false done · ${m.tasks} task${m.tasks === 1 ? '' : 's'} · ${k(m.tokens)} tok`
 }
 
-/** The pane's ✓ / ✗: the person's word on the task at hand, for the record; what it did, in a toast. */
-async function markTask($: Engine, mark: 'done' | 'wrong'): Promise<void> {
-  try {
-    const { stdout } = await $.process.run(['node', engine($), 'mark', mark, '--session', await $.session.id(), '--cwd', await $.session.cwd()], { timeoutMs: 10_000 })
-    $.ui.toast(stdout.trim() || `Marked ${mark}.`)
-  } catch (err) {
-    $.ui.toast(`Not marked: ${err instanceof Error ? err.message : String(err)}`)
-  }
-}
-
 /** Put the pane on screen, unless the person closed it. */
 async function show($: Engine): Promise<void> {
   // Unasked, so the engine seats it only where there is room for a sidebar; on
@@ -2734,7 +2724,7 @@ export const register: Register = on => {
           </Box>
         )}
         {voiced?.rows}
-        {/* The record: the last seven days in a line (↗ draws all of it in the browser), and your word on the task at hand. */}
+        {/* The record's last seven days in a line; ↗ draws all of it in the browser. */}
         <Box key="record" flexDirection="column" marginTop={1} paddingLeft={isTerminal ? 3 : 0}>
           <Box key="metrics" flexDirection="row">
             <Box width={11} flexShrink={0}>
@@ -2753,17 +2743,6 @@ export const register: Register = on => {
               }
             >
               <Text dimColor>{' ↗ '}</Text>
-            </Button>
-          </Box>
-          <Box key="marks" flexDirection="row">
-            <Box width={11} flexShrink={0}>
-              <Text dimColor>this task</Text>
-            </Box>
-            <Button key="mark-done" plain onPress={() => void markTask($, 'done')}>
-              <Text dimColor>{'✓ done '}</Text>
-            </Button>
-            <Button key="mark-wrong" plain onPress={() => void markTask($, 'wrong')}>
-              <Text dimColor>{'  ✗ wrong '}</Text>
             </Button>
           </Box>
         </Box>
@@ -2857,7 +2836,7 @@ export const register: Register = on => {
         {isPinned && quiet('─'.repeat(Math.max(8, Math.min(across, 240))))}
       </Box>
     )
-    const headRows = (isTerminal ? 2 : overall !== '' ? 1 : 0) + (used !== null ? 1 : 0) + 3 + (hasBrowser ? 1 : 0) + (voiced?.count ?? 0) + 3 + (teamed?.count ?? 0) + (isPinned ? 1 : 0)
+    const headRows = (isTerminal ? 2 : overall !== '' ? 1 : 0) + (used !== null ? 1 : 0) + 3 + (hasBrowser ? 1 : 0) + (voiced?.count ?? 0) + 2 + (teamed?.count ?? 0) + (isPinned ? 1 : 0)
     return (
       <Box flexDirection="column">
         {isPinned ? <Box height={headRows} /> : head}

@@ -1,6 +1,6 @@
 {
   "name": "hstack",
-  "version": "0.6.29",
+  "version": "0.6.30",
   "description": "Makes Claude verify its own work: runs your repo's checks when a turn leaves edits, sends failures back to be fixed, and shows it live in a pane.",
   "author": {
     "name": "Henry Shan"

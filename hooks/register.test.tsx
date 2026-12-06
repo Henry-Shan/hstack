@@ -2009,25 +2009,6 @@ test('/hstack stats shows what the session record says, for this repository or a
   expect(ran.slice(ran.indexOf('stats'))).toEqual(['stats', '--cwd', '/repo', '--all', '--tasks', '--since', '7d'])
 })
 
-test('the pane marks the task at hand with one press — ✓ done or ✗ wrong — for the record', async ($, on) => {
-  const seen = host(on, () => PASSING)
-  const toasts: string[] = []
-  on('ui.toast', (_, e) => {
-    toasts.push(e.text)
-    return { value: undefined }
-  })
-  await begin($, seen)
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(((await ui.find({ key: 'mark-done' }))?.text ?? '').trim()).toBe('✓ done')
-  expect(((await ui.find({ key: 'mark-wrong' }))?.text ?? '').trim()).toBe('✗ wrong')
-  await ui.press({ key: 'mark-wrong' })
-  await seen.settle()
-  const ran = seen.ran.filter(a => a.includes('mark')).at(-1) ?? []
-  expect(ran.slice(ran.indexOf('mark'))).toEqual(['mark', 'wrong', '--session', 's1', '--cwd', '/repo'])
-  expect(toasts.length).toBe(1)
-  await ui.unmount()
-})
-
 test('a turn the person stopped mid-way is recorded as stepping in', async ($, on) => {
   const seen = host(on, () => PASSING)
   await begin($, seen)
