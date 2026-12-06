@@ -63,3 +63,16 @@ acknowledgement:
     FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
     OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
     DEALINGS IN THE SOFTWARE.
+
+
+AGENTDEBUG  —  MIT
+
+    lib/diagnose.mjs                quotes three error definitions from detector/error_definitions.py
+
+From https://github.com/ulab-uiuc/AgentDebug, the code released with "Where LLM Agents Fail
+and How They Can Learn From Failures" (arXiv:2509.25370). Only the names and definitions of
+progress_misjudge, outcome_misinterpretation and causal_misattribution are used; how each is
+detected is hstack's own.
+
+    Copyright (c) 2026 U Lab @UIUC
+    Licensed under the MIT License.

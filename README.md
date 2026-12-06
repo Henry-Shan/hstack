@@ -160,6 +160,8 @@ To watch it work before installing anything, clone the repository and run `bash 
 
 **Blocks on what is new.** hstack remembers what was already failing before a turn began. Forty old lint errors are shown as `~ already failing` and left alone; a forty-first is sent back. A failure is surfaced once, in the turn that introduced it.
 
+**Says what went wrong, not only what failed.** A block names the slip behind it where the gate can tell, in the terms of AgentDebug's error taxonomy: Claude said the work was done or passing without having checked (`progress_misjudge`), ran `hstack check` on that very tree and misread the red result (`outcome_misinterpretation`), or changed code and got back the same error as before (`causal_misattribution`). No model is asked: it reads Claude's last reply and what the gate already holds. `"diagnose": false` turns it off.
+
 **Knows when to stop.** If Claude is sent back and changes nothing, it is not sent back again. After three real attempts the failure is left on screen for you.
 
 **Stays out of the way.** A turn that edited nothing costs about a tenth of a second. Nothing runs outside a git repository.
@@ -196,6 +198,7 @@ Only for what cannot be derived. `.hstack.json` at the repository root:
   "skip": ["test:mobile"],
   "maxAttempts": 3,
   "proof": "optional",
+  "diagnose": true,
   "autoApprove": true,
   "gate": true,
   "context": { "budget": 120000, "reminders": [0.25, 0.5, 0.75], "gate": "fit", "retryOnLimit": 0, "finalTurn": false }
