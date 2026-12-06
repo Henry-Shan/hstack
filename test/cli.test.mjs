@@ -534,7 +534,7 @@ test('`hstack keep` copies a file as it stands, outside the file\'s own folder, 
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'hstack-home-')));
   write(home, { '.claude/CLAUDE.md': 'Lead with the answer.\n' });
   const file = join(home, '.claude/CLAUDE.md');
-  const run = () => spawnSync(process.execPath, [BIN, 'keep', file], { cwd: home, encoding: 'utf8', env: { ...process.env, HOME: home, HSTACK_BACKUPS: '' } });
+  const run = () => spawnSync(process.execPath, [BIN, 'keep', file], { cwd: home, encoding: 'utf8', env: { ...process.env, HOME: home, HSTACK_BACKUPS: '', HSTACK_HOME: '' } });
   const first = run();
   assert.equal(first.status, 0);
   const copy = first.stdout.trim();

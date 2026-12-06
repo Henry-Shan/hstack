@@ -47,6 +47,9 @@ test('a reply ends finished, with a question for the person, or neither', () => 
   // From a real run: what was done, then an honest report that the checks fail — not a claim.
   assert.equal(endingOf('I changed `titleCase` in `text.js:6-9` to sentence case. `npm test` now fails 2 of 3 tests. The failures are expected.'), 'none');
   assert.equal(endingOf('Fixed the parser. All 12 tests pass, no failures.'), 'done');
+  // From the hstack A/B runs: how Claude says a feature is finished.
+  assert.equal(endingOf('`hstack stats --since` now accepts minutes (`30m`) as well as `h`, `d` and `w`. The full suite passes (197 of 197) and `tsc -p .` is clean.'), 'done');
+  assert.equal(endingOf('The new test passes, but the full suite has 42 failures that happen with or without my change.'), 'none');
   assert.equal(endingOf("I couldn't reproduce the bug. Can you paste the full error?"), 'question');
   assert.equal(endingOf('Here is the plan:\n\n1. Add the table\n2. Wire the API\n\nShould I start?'), 'question');
 });
@@ -200,6 +203,41 @@ test('the numbers: verified rate, cost per verified task with every token counte
   assert.match(text, /failing\s+\S+ \d\d:\d\d\s+1 turn/);
 });
 
+test('rework is read from what was done: a finished task whose files the next task changed again — after a correction, or built on', () => {
+  const ev = [
+    prompt('w', 0, 'add the login form'),
+    { ...stop('w', 3, { ending: 'done', action: 'pass', changed: 2 }), files: ['web/login.tsx', 'web/api.ts'] },
+    prompt('w', 5, "the submit button doesn't work"),
+    { ...stop('w', 8, { ending: 'done', action: 'pass', changed: 1 }), files: ['web/login.tsx'] },
+    prompt('w', 30, 'add a settings page'),
+    { ...stop('w', 33, { ending: 'done', action: 'pass', changed: 1 }), files: ['web/settings.tsx'] },
+    prompt('w', 40, 'link settings from the login page'),
+    { ...stop('w', 42, { ending: 'done', action: 'pass', changed: 1 }), files: ['web/login.tsx'] },
+  ];
+  // The correction after the first claim reopens that task (rejected) — so it is one task; the later link touches login.tsx again: built on.
+  const list = tasks(ev, { now: clock + 24 * 3600e3 });
+  assert.equal(list.length, 3);
+  assert.equal(list[0].rejected, 1);
+  assert.equal(list[0].reworked, undefined, 'the next task, the settings page, left its files alone');
+  assert.deepEqual(list[1].reworked, undefined);
+  // A correction about an earlier task lands on the task at hand — metrics — but the files say otherwise: the cache task was reworked after a correction.
+  const ev2 = [
+    prompt('x', 0, 'add the cache'),
+    { ...stop('x', 2, { ending: 'done', action: 'pass', changed: 1 }), files: ['src/cache.ts'] },
+    prompt('x', 3, 'now add metrics'),
+    { ...stop('x', 5, { ending: 'done', action: 'pass', changed: 1 }), files: ['src/metrics.ts'] },
+    prompt('x', 6, 'the cache is broken, it never expires'),
+    { ...stop('x', 9, { ending: 'done', action: 'pass', changed: 1 }), files: ['src/cache.ts', 'src/metrics.ts'] },
+  ];
+  const l2 = tasks(ev2, { now: clock + 24 * 3600e3 });
+  assert.equal(l2.length, 2);
+  assert.equal(l2[1].rejected, 1, 'the correction came after the metrics claim');
+  assert.deepEqual(l2[0].reworked, { by: 'now add metrics', files: ['src/cache.ts'], kind: 'correction' });
+  const s = stats([...ev, ...ev2], { now: clock + 24 * 3600e3 });
+  assert.equal(s.reworked.afterCorrection, 1);
+  assert.match(renderStats(s), /Reworked\s+\d+ of \d+ finished tasks/);
+});
+
 // ───────────────────────────────────────────── the person's word, repeated runs, gate modes
 
 const mark = (session, min, m) => ({ t: 'mark', at: at(min), session, root: '/r', mark: m });
@@ -274,7 +312,7 @@ test('the prompt hook and the gate record a turn — prompt, verdict, claim, tok
   writeFileSync(transcript, `${JSON.stringify({ type: 'assistant', message: { id: 'old', usage: { input_tokens: 9e5, output_tokens: 9e5, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }, content: [] } })}\n`);
   const turnSpend = `${JSON.stringify({ type: 'assistant', message: { id: 'm1', model: 'claude-opus-5-5', usage: { input_tokens: 5, output_tokens: 40, cache_read_input_tokens: 500, cache_creation_input_tokens: 10 }, content: [{ type: 'tool_use', name: 'Edit' }, { type: 'tool_use', name: 'Bash', input: { command: 'npm test -- --watch=false\necho more' } }] } })}\n`;
   spawnSync(process.execPath, [BIN, 'on', '--session', 'r1'], { env });
-  spawnSync(process.execPath, [BIN, 'on', '--session', 'r2'], { env });
+  spawnSync(process.execPath, [BIN, 'on', '--session', 'r2', '--shadow'], { env });
 
   // The transcript already holds what the session spent before hstack was switched on: not the first turn's.
   run(['snapshot'], { session_id: 'r1', cwd: root, prompt: 'make a.js better', transcript_path: transcript });
@@ -303,9 +341,10 @@ test('the prompt hook and the gate record a turn — prompt, verdict, claim, tok
   assert.equal(typeof s1.turnMs, 'number');
 
   // Shadow: the same failure is recorded with what the gate would have done, and nothing goes back to Claude.
-  run(['snapshot'], { session_id: 'r2', cwd: root, prompt: 'make a.js worse' }, { HSTACK_GATE: 'shadow' });
+  run(['snapshot'], { session_id: 'r2', cwd: root, prompt: 'make a.js worse' });
   write(root, { 'src/a.js': '// BAD again\n' });
-  const shadow = run(['gate'], { session_id: 'r2', cwd: root, transcript_path: transcript, last_assistant_message: 'All set.', stop_hook_active: false }, { HSTACK_GATE: 'shadow' });
+  // Shadow by the session's own mark (`hstack on --shadow`), with nothing in the environment.
+  const shadow = run(['gate'], { session_id: 'r2', cwd: root, transcript_path: transcript, last_assistant_message: 'All set.', stop_hook_active: false });
   assert.equal(shadow.stdout.trim(), '');
   const s2 = JSON.parse(readFileSync(join(own, 'record', 'r2.jsonl'), 'utf8').trim().split('\n').at(-1));
   assert.equal(s2.gate.action, 'shadow');
@@ -325,6 +364,52 @@ test('the prompt hook and the gate record a turn — prompt, verdict, claim, tok
   assert.match(run(['stats', '--tasks']).stdout, /False "done"\s+2 of 2 claims/);
 });
 
+test('a turn whose edits went into another worktree is checked there: the gate follows the work, not the folder the session started in', () => {
+  const own = tmp('hstack-own-');
+  const env = { ...process.env, HSTACK_HOME: own };
+  const tools = tmp('hstack-tools-');
+  write(tools, { 'check.js': "const t = require('fs').readFileSync('src/a.js','utf8'); if (t.includes('BAD')) { console.error('src/a.js(1,1): error: ' + t.trim()); process.exit(1) }" });
+  const root = repo({ '.hstack.json': { replace: true, checks: [{ name: 'nobad', run: ['node', join(tools, 'check.js')] }] }, 'src/a.js': '// fine\n' });
+  // The worktree Claude made with the shell, and worked in.
+  const tree = join(tools, 'feature');
+  sh(root, 'git', 'worktree', 'add', '-q', '-b', 'feature', tree);
+  write(tree, { 'src/a.js': '// BAD in the feature worktree\n' });
+  const transcript = join(tools, 't.jsonl');
+  writeFileSync(transcript, `${JSON.stringify({ type: 'assistant', message: { id: 'm1', usage: { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }, content: [{ type: 'tool_use', name: 'Edit', input: { file_path: join(tree, 'src/a.js') } }] } })}\n`);
+  spawnSync(process.execPath, [BIN, 'on', '--session', 'w1'], { env });
+  const run = (args, input) => spawnSync(process.execPath, [BIN, ...args], { cwd: root, encoding: 'utf8', input: JSON.stringify(input), env });
+  run(['snapshot'], { session_id: 'w1', cwd: root, prompt: 'build the feature in its own worktree' });
+  const r = run(['gate'], { session_id: 'w1', cwd: root, transcript_path: transcript, last_assistant_message: 'Done.', stop_hook_active: false });
+  assert.match(r.stdout, /"decision":"block"/, 'the session folder is clean; the worktree is not');
+  const stop = JSON.parse(readFileSync(join(own, 'record', 'w1.jsonl'), 'utf8').trim().split('\n').at(-1));
+  assert.equal(stop.root, tree);
+  assert.deepEqual(stop.gate.failed, ['nobad']);
+});
+
+test('edits made with the shell are followed too: `cd <worktree> && …` and `git -C <worktree>` say where the work is', () => {
+  const own = tmp('hstack-own-');
+  const env = { ...process.env, HSTACK_HOME: own };
+  const tools = tmp('hstack-tools-');
+  write(tools, { 'check.js': "const t = require('fs').readFileSync('src/a.js','utf8'); if (t.includes('BAD')) { console.error('src/a.js(1,1): error: ' + t.trim()); process.exit(1) }" });
+  const root = repo({ '.hstack.json': { replace: true, checks: [{ name: 'nobad', run: ['node', join(tools, 'check.js')] }] }, 'src/a.js': '// fine\n' });
+  const tree = join(tools, 'shelled');
+  sh(root, 'git', 'worktree', 'add', '-q', '-b', 'shelled', tree);
+  write(tree, { 'src/a.js': '// BAD, written with cat\n' });
+  sh(tree, 'git', 'commit', '-qam', 'shell edit');
+  const bash = (command) => ({ type: 'tool_use', name: 'Bash', input: { command } });
+  const transcript = join(tools, 't.jsonl');
+  writeFileSync(transcript, `${JSON.stringify({ type: 'assistant', message: { id: 'm1', usage: { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }, content: [bash(`git worktree add ../shelled -b shelled`), bash(`cd ${tree} && cat > src/a.js <<'EOF'\n// BAD\nEOF`), bash(`git -C "${tree}" commit -qam x`)] } })}\n`);
+  spawnSync(process.execPath, [BIN, 'on', '--session', 's9'], { env });
+  const run = (args, input) => spawnSync(process.execPath, [BIN, ...args], { cwd: root, encoding: 'utf8', input: JSON.stringify(input), env });
+  run(['snapshot'], { session_id: 's9', cwd: root, prompt: 'do it in a worktree' });
+  const r = run(['gate'], { session_id: 's9', cwd: root, transcript_path: transcript, last_assistant_message: 'Done.', stop_hook_active: false });
+  // Committed on its branch, so nothing is dirty anywhere: the branch's own changes are what is checked.
+  assert.match(r.stdout, /"decision":"block"/);
+  const stop = JSON.parse(readFileSync(join(own, 'record', 's9.jsonl'), 'utf8').trim().split('\n').at(-1));
+  assert.equal(stop.root, tree);
+  assert.deepEqual(stop.files, ['src/a.js']);
+});
+
 test('`hstack ab` runs the task in its own throwaway clone per run, under each gate mode, with hstack on for each session, and marks every run done as it stands', async () => {
   const { abRun } = await import('../lib/ab.mjs');
   const own = tmp('hstack-own-');
@@ -339,7 +424,10 @@ test('`hstack ab` runs the task in its own throwaway clone per run, under each g
   assert.equal(r.results.length, 4);
   const seen = readFileSync(calls, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   assert.equal(seen.length, 4);
-  assert.deepEqual(seen.map((c) => c.gate).sort(), ['', '', 'shadow', 'shadow']);
+  // The mode is never in the run's environment: the code under test must not inherit it.
+  assert.deepEqual(seen.map((c) => c.gate), ['', '', '', '']);
+  const shadowed = r.results.filter((x) => readFileSync(join(own, 'sessions', x.session), 'utf8').includes('shadow')).map((x) => x.mode);
+  assert.deepEqual(shadowed, ['shadow', 'shadow']);
   for (const c of seen) {
     assert.equal(c.args[0], '-p');
     assert.equal(c.args.at(-1), 'do the thing');

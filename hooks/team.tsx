@@ -487,7 +487,7 @@ function rules(room: string, name: string): string {
     '- Work bigger than one session: cut it into pieces with brain_plan — each small enough for one session, with the files it touches — and claim the first yourself. Open pieces of any plan are handed to every teammate; take one by claiming it.',
     '- Before you start a piece of work, claim it with brain_claim (what, and the files or folders it will touch). The same work already claimed is refused: take another piece, or build on theirs. Pieces that share files are fine: keep to yours, in your own worktree. Your claim holds while you keep working and lapses after 30 quiet minutes. When the piece is finished, brain_release it as done (it goes on your card, with branch and commit, for others to build on); when you give it up, release it as dropped, with why.',
     "- Working close to a teammate (the same files, or an interface you share): follow the decisions on their card, and put yours on yours. Put an approach that failed in deadEnds, with why, so nobody tries it again.",
-    '- Before you call work on a shared repository finished, run brain_merge_check: your branch merged with your teammates\' branches in a scratch worktree, and every check run on the result. Separate branches that each pass can still fail together.',
+    '- Before you call work on a shared repository finished, run brain_merge_check: your branch merged with your teammates\' branches in a scratch worktree, and every check run on the result. Separate branches that each pass can still fail together. Where they conflict, whoever finished second rebases onto the other\'s branch, keeps both changes, re-runs the checks and commits — the fix lives on a branch, never only in a scratch copy.',
   ].join('\n')
 }
 
@@ -1041,7 +1041,7 @@ async function mergeTool($: Engine, input: Record<string, unknown>, say: (text: 
       if (r.error) return say(`Merge check: ${r.error}`, true)
       const conflict = r.conflict ? `${r.conflict.branch} conflicts in ${r.conflict.files.join(', ')}` : ''
       await publish($, { merged: { branches, ok: Boolean(r.ok), conflict, failed: r.failed ?? [], at: Date.now() } }).catch(() => undefined)
-      if (r.conflict) return say(`✗ ${branches.join(' + ')} onto ${r.base}: ${r.conflict.branch} does not merge${r.merged?.length ? ` after ${r.merged.join(', ')}` : ''} — conflicts in ${r.conflict.files.join(', ')}. Agree with its owner who changes what, then merge again.`)
+      if (r.conflict) return say(`✗ ${branches.join(' + ')} onto ${r.base}: ${r.conflict.branch} does not merge${r.merged?.length ? ` after ${r.merged.join(', ')}` : ''} — conflicts in ${r.conflict.files.join(', ')}. Whoever finished second resolves it: rebase that branch onto the other (\`git rebase <other branch>\`), keep both changes, run the checks, commit, and merge-check again — then put the outcome on your card.`)
       const failing = Object.entries(r.tails ?? {}).map(([name, tail]) => `✗ ${name}\n${tail.map(l => `    ${l}`).join('\n')}`).join('\n')
       return say(`${r.ok ? '✓' : '✗'} ${branches.join(' + ')} onto ${r.base} (${r.head}): ${r.checks?.length ?? 0} check${r.checks?.length === 1 ? '' : 's'}, ${r.failed?.length ? `failing: ${r.failed.join(', ')}` : 'all passing'}${failing ? `\n${failing}` : ''}`)
     }

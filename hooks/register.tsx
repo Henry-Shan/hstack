@@ -1376,7 +1376,7 @@ export const register: Register = on => {
     if (asked[0]?.toLowerCase() === 'mark') {
       try {
         const { stdout } = await $.process.run(['node', engine($), 'mark', ...asked.slice(1), '--session', await $.session.id(), '--cwd', await $.session.cwd()], { timeoutMs: 10_000 })
-        return { text: `hstack: ${stdout.trim()}` }
+        return { text: stdout.trim() }
       } catch (err) {
         return { text: `hstack: not marked: ${err instanceof Error ? err.message : String(err)}` }
       }
