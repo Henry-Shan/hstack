@@ -1332,7 +1332,7 @@ export const register: Register = on => {
     await $.command.register({
       name: 'hstack',
       description: 'Switch hstack on in this session and show its pane; `off` switches it off, `pause` and `resume` its end-of-turn gate, `context` lets Claude edit its own context',
-      argumentHint: '[off|pause|resume|stats|stats all|context|context off|context undo|team host|team join <url> <secret>|team leave]',
+      argumentHint: '[off|pause|resume|stats|stats all|mark done|mark wrong|context|context off|context undo|team host|team join <url> <secret>|team leave]',
     })
     const started = await next(e)
     // A session being resumed, or the plugin reloaded, was already asked in.
@@ -1370,6 +1370,15 @@ export const register: Register = on => {
         return { text: (stdout || stderr).trim() || 'hstack: no record yet.' }
       } catch (err) {
         return { text: `hstack: the record could not be read: ${err instanceof Error ? err.message : String(err)}` }
+      }
+    }
+    // `/hstack mark done|wrong|drop|new`: the person's own word on the task at hand, for the record.
+    if (asked[0]?.toLowerCase() === 'mark') {
+      try {
+        const { stdout } = await $.process.run(['node', engine($), 'mark', ...asked.slice(1), '--session', await $.session.id(), '--cwd', await $.session.cwd()], { timeoutMs: 10_000 })
+        return { text: `hstack: ${stdout.trim()}` }
+      } catch (err) {
+        return { text: `hstack: not marked: ${err instanceof Error ? err.message : String(err)}` }
       }
     }
     const teamed = await teamCommand($, e.args)

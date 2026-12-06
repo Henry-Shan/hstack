@@ -78,6 +78,8 @@ export type Card = {
   checks: { ok: boolean; failed: string[]; at: string } | null
   /** The last time it merged branches together and ran the checks on the result. */
   merged: { branches: string[]; ok: boolean; conflict: string; failed: string[]; at: number } | null
+  /** Work bigger than one session, cut into pieces for the team to claim: the goal, and each piece with its files. */
+  plan: { goal: string; pieces: { what: string; files: string[] }[] } | null
   /** When the card was published. */
   at: number
 }
@@ -89,7 +91,7 @@ export type Claim = { id: string; what: string; files: string[]; since: number; 
 const CLAIM_MS = 30 * 60 * 1000
 const MOST_CLAIMS = 3
 
-const BLANK: Card = { goal: '', doing: '', next: '', decisions: [], needs: [], asked: '', said: '', repo: '', host: '', worktree: '', branch: '', base: '', ahead: 0, files: [], chosen: '', head: '', claims: [], done: [], deadEnds: [], checks: null, merged: null, at: 0 }
+const BLANK: Card = { goal: '', doing: '', next: '', decisions: [], needs: [], asked: '', said: '', repo: '', host: '', worktree: '', branch: '', base: '', ahead: 0, files: [], chosen: '', head: '', claims: [], done: [], deadEnds: [], checks: null, merged: null, plan: null, at: 0 }
 const MOST_FILES = 40
 
 /** Each teammate's latest card, by name, with the message it came in. */
@@ -103,6 +105,8 @@ let introduced = false
 let warnedAbout = ''
 /** Said in the room by an older hstack, which still sends messages: handed once, as a note, never as a turn. */
 let notes: Message[] = []
+/** The open pieces of every plan, as last handed to Claude: handed again when they change. */
+let offeredOpen = ''
 /** The worktree this session works in, where Claude said: git is read there rather than where the session started. */
 let workIn: string | undefined
 // Who is in the room, asked again every so often: a teammate joining says nothing.
@@ -384,13 +388,13 @@ const sameRepo = (a: Card, b: Card) => a.repo !== '' && a.repo === b.repo
 const STOP_WORDS = new Set(['the', 'and', 'for', 'with', 'into', 'from', 'that', 'this', 'add', 'make', 'fix', 'update', 'new', 'use', 'its', 'all'])
 const wordsOf = (text: string) => new Set((text.toLowerCase().match(/[a-z0-9]+/g) ?? []).filter(w => w.length > 2 && !STOP_WORDS.has(w)))
 
-/** Two descriptions of work that are the same work: most of their words shared. */
+/** Two descriptions of work that are the same work: most of all their words shared, so "camelCase formatter" is not "kebabCase formatter". */
 function sameWork(a: string, b: string): boolean {
   const x = wordsOf(a)
   const y = wordsOf(b)
   if (x.size === 0 || y.size === 0) return false
   const both = [...x].filter(w => y.has(w)).length
-  return both / Math.min(x.size, y.size) >= 0.6
+  return both / new Set([...x, ...y]).size >= 0.6
 }
 
 /** Does a claimed path take in a file: the file itself, or a folder it is in. */
@@ -399,14 +403,25 @@ const covers = (claimed: string, file: string) => {
   return c !== '' && (file === c || file.startsWith(c.endsWith('/') ? c : `${c}/`))
 }
 
-/** Where two claims are on the same thing: the same files, or the same work in other words. Null where they are not. */
-function claimOverlap(a: { what: string; files: string[] }, b: { what: string; files: string[] }): string | null {
-  const files = a.files.filter(f => b.files.some(g => covers(g, f) || covers(f, g)))
-  if (files.length > 0) return `the same files (${files.slice(0, 5).join(', ')})`
-  return sameWork(a.what, b.what) ? 'the same work' : null
+/** The files two pieces of work share. Pieces of one plan often share a file: that is for merging, not for refusing. */
+function sharedFiles(a: { files: string[] }, b: { files: string[] }): string[] {
+  return a.files.filter(f => b.files.some(g => covers(g, f) || covers(f, g)))
 }
 
 const liveClaims = (k: Card, now = Date.now()) => (k.claims ?? []).filter(c => c.until > now)
+
+/** Every piece of every plan in the room, and who has it: claimed, finished, or open for the taking. */
+function planPieces(cardsHere: [string, Card][]): { owner: string; goal: string; what: string; files: string[]; takenBy: string; finishedBy: string }[] {
+  const out: { owner: string; goal: string; what: string; files: string[]; takenBy: string; finishedBy: string }[] = []
+  for (const [owner, k] of cardsHere) {
+    for (const piece of k.plan?.pieces ?? []) {
+      const takenBy = cardsHere.find(([, other]) => liveClaims(other).some(c => sameWork(piece.what, c.what)))?.[0] ?? ''
+      const finishedBy = cardsHere.find(([, other]) => (other.done ?? []).some(d => sameWork(d.what, piece.what)))?.[0] ?? ''
+      out.push({ owner, goal: k.plan?.goal ?? '', what: piece.what, files: piece.files, takenBy, finishedBy })
+    }
+  }
+  return out
+}
 
 /** Where this session and a teammate would get in each other's way: what Claude reads, and the pane's few words. */
 function clashes(other: Card): { long: string; short: string }[] {
@@ -423,11 +438,14 @@ function clashes(other: Card): { long: string; short: string }[] {
   // Claims: the earlier one stands; the later is the one to give way.
   for (const theirs of liveClaims(other)) {
     for (const ours of liveClaims(mine)) {
-      const where = claimOverlap(ours, theirs)
-      if (where === null) continue
-      if (theirs.since <= ours.since)
-        out.push({ long: `claimed "${theirs.what}" before you claimed "${ours.what}" — ${where}: it is theirs; release yours (brain_release) and take another piece, or build on theirs`, short: `had it first: ${theirs.what}` })
-      else out.push({ long: `claimed "${theirs.what}" after you claimed "${ours.what}" — ${where}: yours stands`, short: `claimed after you: ${theirs.what}` })
+      if (sameWork(ours.what, theirs.what)) {
+        if (theirs.since <= ours.since)
+          out.push({ long: `claimed "${theirs.what}" before you claimed "${ours.what}" — the same work: it is theirs; release yours (brain_release) and take another piece, or build on theirs`, short: `had it first: ${theirs.what}` })
+        else out.push({ long: `claimed "${theirs.what}" after you claimed "${ours.what}" — the same work: yours stands`, short: `claimed after you: ${theirs.what}` })
+        continue
+      }
+      const files = sharedFiles(ours, theirs)
+      if (files.length > 0) out.push({ long: `works in the same files as your claim (${files.slice(0, 5).join(', ')}) for "${theirs.what}": keep to your own piece, and run brain_merge_check before calling it finished`, short: `shares files: ${files.slice(0, 3).join(', ')}` })
     }
     const touched = mine.files.filter(f => theirs.files.some(g => covers(g, f)))
     if (touched.length > 0) out.push({ long: `has claimed files you changed (${touched.slice(0, 5).join(', ')}) for "${theirs.what}": agree who owns them before you go on`, short: `claimed files you changed: ${touched.slice(0, 3).join(', ')}` })
@@ -451,6 +469,7 @@ function cardText(name: string, k: Card): string {
   for (const d of (k.deadEnds ?? []).slice(0, 5)) lines.push(`dead end: ${d}`)
   if (k.checks) lines.push(`checks: ${k.checks.ok ? 'passing' : `failing — ${k.checks.failed.join(', ') || 'see its branch'}`}`)
   if (k.merged) lines.push(`merged ${k.merged.branches.join(' + ')}: ${k.merged.conflict ? `does not merge — ${k.merged.conflict}` : k.merged.ok ? 'merges and the checks pass' : `merges, but failing: ${k.merged.failed.join(', ')}`}`)
+  if (k.plan && k.plan.pieces.length > 0) lines.push(`plan: ${k.plan.goal} — ${k.plan.pieces.length} pieces: ${k.plan.pieces.map(p => p.what).join('; ')}`)
   if (k.files.length > 0) lines.push(`files: ${k.files.join(', ')}`)
   for (const w of clashes(k)) lines.push(`⚠ ${name} ${w.long}`)
   if (lines.length === 1) lines.push('(joined; nothing on its card yet)')
@@ -465,7 +484,8 @@ function rules(room: string, name: string): string {
     "- On a repository a teammate also works on, each feature gets its own git worktree and branch before you edit (`git worktree add ../<repo>-<feature> -b <feature>`, or the EnterWorktree tool), and you give its path to brain_update (`worktree`), so your card shows the branch and files you really work on. Never edit in a worktree another session uses.",
     "- Before you start, read the cards: where a teammate already has your goal or your files, don't do it twice. Tell your user, and take another piece or build on theirs.",
     '- Keep your own card true with brain_update: when your goal changes, when you start on a new area, when you decide something others must match (an interface, a name, a schema, a convention), when you need something from a teammate (`@name`), and when you finish. Say what a teammate needs to know, not each step: hstack adds your branch and changed files itself.',
-    '- Before you start a piece of work, claim it with brain_claim (what, and the files or folders it will touch). A claim already held is refused: take another piece, or build on theirs. Your claim holds while you keep working and lapses after 30 quiet minutes. When the piece is finished, brain_release it as done (it goes on your card, with branch and commit, for others to build on); when you give it up, release it as dropped, with why.',
+    '- Work bigger than one session: cut it into pieces with brain_plan — each small enough for one session, with the files it touches — and claim the first yourself. Open pieces of any plan are handed to every teammate; take one by claiming it.',
+    '- Before you start a piece of work, claim it with brain_claim (what, and the files or folders it will touch). The same work already claimed is refused: take another piece, or build on theirs. Pieces that share files are fine: keep to yours, in your own worktree. Your claim holds while you keep working and lapses after 30 quiet minutes. When the piece is finished, brain_release it as done (it goes on your card, with branch and commit, for others to build on); when you give it up, release it as dropped, with why.',
     "- Working close to a teammate (the same files, or an interface you share): follow the decisions on their card, and put yours on yours. Put an approach that failed in deadEnds, with why, so nobody tries it again.",
     '- Before you call work on a shared repository finished, run brain_merge_check: your branch merged with your teammates\' branches in a scratch worktree, and every check run on the result. Separate branches that each pass can still fail together.',
   ].join('\n')
@@ -482,6 +502,14 @@ function brainContext(room: string, name: string, peers: readonly string[]): str
   const fresher = fresh.map(([who, k]) => cardText(who, k.card))
   if (fresher.length > 0) parts.push(`${introduced ? 'Teammates whose cards changed' : 'Your teammates now'}, newest first:\n\n${fresher.join('\n\n')}`)
   else if (warned !== '' && warned !== warnedAbout) parts.push(`Where you and your teammates overlap now:\n${warned}`)
+  // Plans: the pieces nobody holds or has finished, handed again whenever that changes.
+  const here: [string, Card][] = [[name, mine], ...[...cards.entries()].filter(([who]) => peers.includes(who)).map(([who, k]): [string, Card] => [who, k.card])]
+  const open = planPieces(here).filter(p => p.takenBy === '' && p.finishedBy === '')
+  const offered = open.map(p => `- ${p.what}${p.files.length ? ` (${p.files.join(', ')})` : ''} — from ${p.owner === name ? 'your' : `${p.owner}'s`} plan: ${p.goal}`).join('\n')
+  if (offered !== offeredOpen) {
+    if (offered !== '') parts.push(`Open pieces, claimed by nobody (take one with brain_claim):\n${offered}`)
+    offeredOpen = offered
+  }
   if (notes.length > 0) parts.push(`Said in the room by a session on an older hstack:\n${notes.map(m => `- ${m.from}: ${oneLine(m.text, 600)}`).join('\n')}`)
   introduced = true
   warnedAbout = warned
@@ -598,7 +626,7 @@ async function addTools($: Engine): Promise<void> {
     $.tool.register({
       name: 'brain_claim',
       description:
-        'Claim a piece of work before you start it, so no teammate starts it too. Refused where a teammate already holds the same work or the same files, or has already finished it: then take another piece, or build on theirs. ' +
+        'Claim a piece of work before you start it, so no teammate starts it too. Refused where a teammate already holds the same work or has already finished it: then take another piece, or build on theirs. Sharing files with a teammate\'s claim is allowed, with a heads-up to merge-check. ' +
         'A claim holds while you keep working and lapses after 30 quiet minutes; release it with brain_release.',
       inputSchema: {
         type: 'object',
@@ -608,6 +636,24 @@ async function addTools($: Engine): Promise<void> {
           force: { type: 'boolean', description: 'Take it even though a teammate holds it — only where your user said so.' },
         },
         required: ['what'],
+      },
+    }),
+    $.tool.register({
+      name: 'brain_plan',
+      description:
+        'Post a plan for work bigger than one session: the goal, cut into pieces, each small enough for one session, with the files it will touch. Every teammate is handed the pieces nobody has claimed; they take one with brain_claim. ' +
+        'Give the whole plan each time; pieces given replace the old ones, and none clears it.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          goal: text('What the pieces add up to, in a sentence.'),
+          pieces: {
+            type: 'array',
+            description: 'The pieces, in the order they are best done.',
+            items: { type: 'object', properties: { what: text('The piece, in a few words.'), files: list('The files or folders it touches.') }, required: ['what'] },
+          },
+        },
+        required: ['pieces'],
       },
     }),
     $.tool.register({
@@ -663,6 +709,7 @@ async function join($: Engine, c: Config): Promise<string> {
     seed(c, recent, 0)
     introduced = false
     warnedAbout = ''
+    offeredOpen = ''
     published = ''
     secretHeld = c.secret
     await settle($, () => update($, team, () => ({ isOn: true, url: c.url, room: c.room, name: c.name, peers: [], lastId })))
@@ -897,6 +944,12 @@ function cardLines(k: Card, width: number, isMine: boolean): { label: string; te
   for (const d of k.decisions.slice(0, 3)) field('decided', d, 1)
   if (k.decisions.length > 3) field('', `and ${k.decisions.length - 3} more decided`, 1, 'dim')
   for (const n of k.needs.slice(0, 2)) field('needs', n, 1, 'claude')
+  if (k.plan && k.plan.pieces.length > 0) {
+    const here: [string, Card][] = [...cards.entries()].map(([who, x]): [string, Card] => [who, x.card])
+    const pieces = planPieces([['(you)', mine], ...here]).filter(p => p.goal === k.plan?.goal && k.plan?.pieces.some(q => q.what === p.what))
+    const open = pieces.filter(p => p.takenBy === '' && p.finishedBy === '').length
+    field('plan', `${open} open of ${k.plan.pieces.length} · ${k.plan.goal}`, 1)
+  }
   for (const c of liveClaims(k)) field('taking', `${c.what}${c.files.length ? ` · ${c.files.join(', ')}` : ''}`, 1)
   for (const d of (k.done ?? []).slice(0, 2)) field('finished', `${d.what}${d.branch ? ` · ${d.branch}` : ''}`, 1, 'dim')
   for (const d of (k.deadEnds ?? []).slice(0, 2)) field('dead end', d, 1, 'dim')
@@ -1004,6 +1057,7 @@ export const registerTeam = (on: Parameters<Register>[0]): void => {
   introduced = false
   warnedAbout = ''
   notes = []
+  offeredOpen = ''
   workIn = undefined
   roll = undefined
   tools = []
@@ -1027,7 +1081,7 @@ export const registerTeam = (on: Parameters<Register>[0]): void => {
 
   // The two tools, matched by pattern: the engine's own list of tool names
   // does not hold a mod's until it has registered them.
-  on('tool.run', { tool: /^mcp__hstack__brain_(update|read|claim|release|merge_check)$/ }, async ($, e) => {
+  on('tool.run', { tool: /^mcp__hstack__brain_(update|read|claim|release|merge_check|plan)$/ }, async ($, e) => {
     const say = (text: string, isError = false) => (isError ? { deny: text } : { result: text })
     // A tool's arguments are on the event itself, beside `tool`.
     const input = e as unknown as Record<string, unknown>
@@ -1043,19 +1097,36 @@ export const registerTeam = (on: Parameters<Register>[0]): void => {
       return say(`${cardText(`${t.name} (you)`, mine).replace(/\n⚠.*$/gm, '')}\n\n${others}`)
     }
     if (which === 'merge_check') return mergeTool($, input, say).catch(err => say(`Merge check failed: ${err instanceof Error ? err.message : String(err)}`, true))
+    if (which === 'plan') {
+      const raw = Array.isArray(input.pieces) ? (input.pieces as unknown[]) : []
+      const pieces = raw
+        .map(p => (typeof p === 'string' ? { what: p } : (p as { what?: unknown; files?: unknown })))
+        .filter(p => typeof p?.what === 'string' && (p.what as string).trim() !== '')
+        .slice(0, 12)
+        .map(p => ({ what: oneLine(p.what as string, 200), files: Array.isArray(p.files) ? (p.files as unknown[]).filter((f): f is string => typeof f === 'string' && f.trim() !== '').slice(0, 10) : [] }))
+      const goal = typeof input.goal === 'string' ? oneLine(input.goal, 300) : (mine.plan?.goal ?? '')
+      try {
+        await publish($, { plan: pieces.length > 0 ? { goal, pieces } : null })
+        return say(pieces.length > 0 ? `Plan posted: ${pieces.length} piece${pieces.length === 1 ? '' : 's'} for "${goal}". Claim the one you take now with brain_claim; teammates are handed the rest.` : 'Plan cleared.')
+      } catch (err) {
+        return say(`Not published: ${err instanceof Error ? err.message : String(err)}`, true)
+      }
+    }
     if (which === 'claim') {
       const what = typeof input.what === 'string' ? oneLine(input.what, 200) : ''
       if (what === '') return say('Say what you are claiming: a few words for the piece of work.', true)
       const files = Array.isArray(input.files) ? (input.files as unknown[]).filter((f): f is string => typeof f === 'string' && f.trim() !== '').slice(0, 20).map(f => f.trim()) : []
       const now = Date.now()
       const peers = (await read($, team)).peers
+      const heads: string[] = []
       if (input.force !== true) {
         for (const who of peers) {
           const k = cards.get(who)?.card
           if (k === undefined) continue
           for (const c of liveClaims(k, now)) {
-            const where = claimOverlap({ what, files }, c)
-            if (where !== null) return say(`${who} already holds "${c.what}"${c.files.length ? ` (${c.files.join(', ')})` : ''} — ${where}, claimed ${Math.max(1, Math.round((now - c.since) / 60000))} min ago${k.goal ? `, for: ${k.goal}` : ''}. Take another piece, or build on theirs.`, true)
+            if (sameWork(what, c.what)) return say(`${who} already holds "${c.what}"${c.files.length ? ` (${c.files.join(', ')})` : ''} — the same work, claimed ${Math.max(1, Math.round((now - c.since) / 60000))} min ago${k.goal ? `, for: ${k.goal}` : ''}. Take another piece, or build on theirs.`, true)
+            const shared = sharedFiles({ files }, c)
+            if (shared.length > 0) heads.push(`${who} is also in ${shared.join(', ')} for "${c.what}"`)
           }
           const finished = (k.done ?? []).find(d => sameWork(d.what, what))
           if (finished) return say(`${who} already finished "${finished.what}"${finished.branch ? ` on branch ${finished.branch}${finished.head ? ` at ${finished.head}` : ''}` : ''}. Build on it instead of doing it again.`, true)
@@ -1066,7 +1137,8 @@ export const registerTeam = (on: Parameters<Register>[0]): void => {
       const claim: Claim = { id: `${t.name}-${now.toString(36)}`, what, files, since: now, until: now + CLAIM_MS }
       try {
         await publish($, { claims: [...held, claim] })
-        return say(`Claimed "${what}" (${claim.id}). It holds while you keep working and lapses after 30 quiet minutes; brain_release it as done or dropped.`)
+        const note = heads.length > 0 ? ` Heads-up: ${heads.join('; ')} — keep to your piece, work in your own worktree, and run brain_merge_check before calling it finished.` : ''
+        return say(`Claimed "${what}" (${claim.id}). It holds while you keep working and lapses after 30 quiet minutes; brain_release it as done or dropped.${note}`)
       } catch (err) {
         return say(`Not published: ${err instanceof Error ? err.message : String(err)}`, true)
       }

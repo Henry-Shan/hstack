@@ -1513,7 +1513,7 @@ test('/hstack team join: saved owner-only, listened to with the secret kept off 
   expect(hub.asked.filter(a => a.path.startsWith('/rooms')).every(a => a.auth === 'Bearer s3cret-Key')).toBe(true)
   // Nothing from the room starts a turn: a teammate is read, not heard.
   expect(submitted).toEqual([])
-  expect(registered.sort()).toEqual(['brain_claim', 'brain_merge_check', 'brain_read', 'brain_release', 'brain_update'])
+  expect(registered.sort()).toEqual(['brain_claim', 'brain_merge_check', 'brain_plan', 'brain_read', 'brain_release', 'brain_update'])
 
   // This session's card went to the room as it joined; Claude's words go on it with brain_update.
   const posts = () => hub.asked.filter(a => a.method === 'POST').map(a => JSON.parse(a.body ?? '{}') as { from: string; text: string })
@@ -1726,10 +1726,15 @@ test('claims: a piece another session holds is refused, naming who and why; a fr
     deadEnds: string[]
   }
 
-  // The same files bob holds, in other words: refused, with who holds it.
-  const taken = await call('brain_claim', { what: 'rate limit the reset route', files: ['api/reset.ts'] })
+  // The work bob holds, in other words: refused, with who holds it.
+  const taken = await call('brain_claim', { what: 'reset API endpoint', files: ['api/reset.ts'] })
   expect(taken).toContain('bob already holds \\"the reset API endpoint\\"')
-  expect(taken).toContain('the same files (api/reset.ts)')
+  expect(taken).toContain('the same work')
+  // Other work in files bob's claim covers: taken, with a heads-up — pieces of one plan often share a file.
+  const sharing = await call('brain_claim', { what: 'rate limit the reset route', files: ['api/reset.ts'] })
+  expect(sharing).toContain('Claimed')
+  expect(sharing).toContain('Heads-up: bob is also in api/reset.ts')
+  await call('brain_release', { what: 'rate limit the reset route', outcome: 'dropped' })
   // Work bob already finished: refused, pointing at where it is.
   expect(await call('brain_claim', { what: 'reset email template' })).toContain('bob already finished \\"the reset email template\\" on branch reset-api at abc123')
   // A free piece: taken, and on this session's card, held for a while.
@@ -1762,6 +1767,41 @@ test('claims: a piece another session holds is refused, naming who and why; a fr
   await ui.unmount()
 })
 
+test('a plan cuts work into pieces: the ones nobody holds are handed to every teammate, and handed again as they are taken', async ($, on) => {
+  const now = Date.now()
+  const plan = { goal: 'Password reset', pieces: [{ what: 'reset API endpoint', files: ['api/reset.ts'] }, { what: 'reset email template', files: ['email/reset.html'] }, { what: 'reset page UI', files: ['web/reset.tsx'] }] }
+  const bobCard = { repo: 'github.com/acme/app', plan, claims: [{ id: 'bob-1', what: 'reset API endpoint', files: ['api/reset.ts'], since: now - 60000, until: now + 25 * 60000 }] }
+  const seen = host(on, argv => (argv[0] === 'curl' ? sse({ id: 6, room: 'main', from: 'bob', text: `[brain] ${JSON.stringify(bobCard)}`, ts: 1 }) : PASSING))
+  relayHub(on)
+  const submitted: { context: readonly string[] }[] = []
+  on('prompt.submit', (_, e) => {
+    submitted.push({ context: e.context ?? [] })
+    return { text: e.text }
+  })
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__hstack__${e.name}` } }) as never)
+  await begin($, seen)
+  await $.command.run({ ...COMMAND, args: 'team join http://10.0.0.2:8790 s3cret-Key main' })
+  await seen.settle()
+  await $.prompt.submit({ text: 'what can I take?' } as never)
+  const first = submitted.at(-1)?.context.join('\n') ?? ''
+  expect(first).toContain("Open pieces, claimed by nobody (take one with brain_claim):\n- reset email template (email/reset.html) — from bob's plan: Password reset\n- reset page UI (web/reset.tsx) — from bob's plan: Password reset")
+  expect(first).not.toContain('- reset API endpoint')
+  // Taking one: the next prompt hands the pieces still open, and only those.
+  expect(JSON.stringify(await $.tool.call({ tool: 'mcp__hstack__brain_claim', what: 'reset email template', files: ['email/reset.html'] } as never))).toContain('Claimed')
+  await $.prompt.submit({ text: 'ok' } as never)
+  const second = submitted.at(-1)?.context.join('\n') ?? ''
+  expect(second).toContain('- reset page UI (web/reset.tsx)')
+  expect(second).not.toContain('- reset email template')
+  // Nothing changed: not handed again.
+  await $.prompt.submit({ text: 'and?' } as never)
+  expect(submitted.at(-1)?.context ?? []).toEqual([])
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await texts(ui)).filter(t => t.includes('open of'))).toEqual(['1 open of 3 · Password reset'])
+  await ui.unmount()
+  // This session's own plan, posted.
+  expect(JSON.stringify(await $.tool.call({ tool: 'mcp__hstack__brain_plan', goal: 'Docs', pieces: [{ what: 'API docs' }, 'changelog'] } as never))).toContain('Plan posted: 2 pieces for \\"Docs\\"')
+})
+
 test('a claim that lapsed blocks nobody, and two claims on the same work: the earlier one stands and the later one is told to give way', async ($, on) => {
   const now = Date.now()
   const old = { repo: 'github.com/acme/app', claims: [{ id: 'bob-0', what: 'dark mode toggle', files: ['ui/theme.ts'], since: now - 90 * 60000, until: now - 60000 }] }
@@ -1783,7 +1823,7 @@ test('a claim that lapsed blocks nobody, and two claims on the same work: the ea
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
   await seen.settle()
   await $.prompt.submit({ text: 'status?' } as never)
-  expect(submitted.at(-1)?.context.join('\n')).toContain('⚠ bob claimed "dark mode toggle" after you claimed "the dark mode toggle" — the same files (ui/theme.ts): yours stands')
+  expect(submitted.at(-1)?.context.join('\n')).toContain('⚠ bob claimed "dark mode toggle" after you claimed "the dark mode toggle" — the same work: yours stands')
 })
 
 test('brain_merge_check merges this branch with the teammates\' branches that have work of their own, says what it found, and puts it on the card', async ($, on) => {

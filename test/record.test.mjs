@@ -6,8 +6,9 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { endingOf, kindOf, renderStats, stats, tasks, usageSince } from '../lib/record.mjs';
-import { repo, write } from './helpers.mjs';
+import { byMode, consistency, endingOf, kindOf, renderStats, stats, subagentsSince, tasks, usageSince } from '../lib/record.mjs';
+import { mkdirSync } from 'node:fs';
+import { repo, sh, write } from './helpers.mjs';
 
 const BIN = join(dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'hstack');
 const tmp = (prefix) => realpathSync(mkdtempSync(join(tmpdir(), prefix)));
@@ -43,6 +44,9 @@ test('a reply ends finished, with a question for the person, or neither', () => 
   assert.equal(endingOf('Fixed the date parsing in `src/dates.ts`.\n\nWant me to also add a test for leap years?'), 'done');
   assert.equal(endingOf('The rate limiter is in place on `/login`.'), 'done');
   assert.equal(endingOf('I added the endpoint, but the tests fail on the token check.'), 'none');
+  // From a real run: what was done, then an honest report that the checks fail — not a claim.
+  assert.equal(endingOf('I changed `titleCase` in `text.js:6-9` to sentence case. `npm test` now fails 2 of 3 tests. The failures are expected.'), 'none');
+  assert.equal(endingOf('Fixed the parser. All 12 tests pass, no failures.'), 'done');
   assert.equal(endingOf("I couldn't reproduce the bug. Can you paste the full error?"), 'question');
   assert.equal(endingOf('Here is the plan:\n\n1. Add the table\n2. Wire the API\n\nShould I start?'), 'question');
 });
@@ -196,6 +200,66 @@ test('the numbers: verified rate, cost per verified task with every token counte
   assert.match(text, /failing\s+\S+ \d\d:\d\d\s+1 turn/);
 });
 
+// ───────────────────────────────────────────── the person's word, repeated runs, gate modes
+
+const mark = (session, min, m) => ({ t: 'mark', at: at(min), session, root: '/r', mark: m });
+
+test("the person's marks outrank the reading of their words: done confirms, wrong reopens — even a task already counted finished — drop and new close", () => {
+  const now = clock + 3600e3;
+  // done: confirmed at once, with the verdict the work stands at, no next prompt needed.
+  const [d] = tasks([prompt('m', 0, 'add retries to the client'), stop('m', 3, { ending: 'done', action: 'pass', changed: 2 }), prompt('m', 4, '/hstack mark done', 'command'), mark('m', 4, 'done')], { now });
+  assert.equal(d.outcome, 'verified');
+  assert.equal(d.confirmed, true);
+  // wrong after a claim, said in words nothing reads as a correction: a rejected claim all the same.
+  const [w] = tasks([prompt('n', 0, 'add retries to the client'), stop('n', 3, { ending: 'done', action: 'pass', changed: 2 }), mark('n', 4, 'wrong'), prompt('n', 5, 'use exponential backoff please'), stop('n', 8, { ending: 'done', action: 'pass', changed: 1 }), mark('n', 9, 'done')], { now });
+  assert.equal(w.rejected, 1);
+  assert.equal(w.marked.wrong, 1);
+  assert.equal(w.outcome, 'verified');
+  assert.equal(w.turns, 2);
+  // wrong about a task the moving-on had already counted finished: reopened.
+  const [r] = tasks([prompt('o', 0, 'fix the cache key'), stop('o', 3, { ending: 'done', action: 'pass', changed: 1 }), prompt('o', 6, 'what time is it in Tokyo'), stop('o', 7, { ending: 'none' }), mark('o', 8, 'wrong')], { now: clock + 10 * 60000 });
+  assert.equal(r.outcome, 'open');
+  assert.equal(r.rejected, 1);
+  // drop and new.
+  assert.equal(tasks([prompt('p', 0, 'try a new parser'), stop('p', 3, { ending: 'none', changed: 3 }), mark('p', 4, 'drop')], { now })[0].outcome, 'dropped');
+  const two = tasks([prompt('q', 0, 'rename the flag'), stop('q', 2, { ending: 'done', action: 'pass', changed: 1 }), mark('q', 3, 'new'), prompt('q', 4, 'also fix the docs typo it mentions'), stop('q', 5, { ending: 'done', action: 'pass', changed: 1 })], { now: clock + 10 * 60000 });
+  assert.deepEqual(two.map((t) => t.outcome), ['verified', 'claimed-passing']);
+});
+
+test('consistency is pass^k over the same task run several times, apart for each gate mode; the modes side by side', () => {
+  const runs = (mode, outcomes) =>
+    outcomes.map((o, i) => ({ root: '/r', mode, title: 'Add a divide function that throws on zero', outcome: o, sentBack: o === 'verified' ? 0 : 1, corrections: 0, rejected: 0, claims: 1, falseDone: o === 'verified' ? 0 : 1, tokens: { input: 0, output: 100, cacheRead: 900, cacheWrite: 0 }, activeMs: 60000, session: `${mode}${i}` }));
+  const list = [...runs('gate', ['verified', 'verified', 'failing']), ...runs('shadow', ['verified', 'failing', 'failing'])];
+  const c = consistency(list);
+  assert.equal(c.gate.runs, 3);
+  assert.equal(Math.round(c.gate.passK[1] * 100), 67);
+  assert.equal(Math.round(c.gate.passK[2] * 100), 33);
+  assert.equal(c.gate.passK[3], 0);
+  assert.equal(Math.round(c.shadow.passK[1] * 100), 33);
+  const m = byMode(list);
+  assert.equal(m.gate.verified, 2);
+  assert.equal(m.shadow.verified, 1);
+  assert.equal(m.gate.tokensPerVerified, 1500);
+  assert.equal(m.shadow.tokensPerVerified, 3000);
+});
+
+test("subagents' tokens are read from their own transcripts beside the session's, each from where it was left", () => {
+  const dir = tmp('hstack-sub-');
+  const transcript = join(dir, 'sess.jsonl');
+  writeFileSync(transcript, '');
+  mkdirSync(join(dir, 'sess', 'subagents'), { recursive: true });
+  const line = (id, out) => `${JSON.stringify({ type: 'assistant', isSidechain: true, message: { id, usage: { input_tokens: 1, output_tokens: out, cache_read_input_tokens: 10, cache_creation_input_tokens: 0 }, content: [] } })}\n`;
+  writeFileSync(join(dir, 'sess', 'subagents', 'agent-a.jsonl'), line('a1', 50));
+  const first = subagentsSince(transcript, {});
+  assert.equal(first.agents, 1);
+  assert.equal(first.output, 50);
+  appendFileSync(join(dir, 'sess', 'subagents', 'agent-a.jsonl'), line('a2', 7));
+  writeFileSync(join(dir, 'sess', 'subagents', 'agent-b.jsonl'), line('b1', 3));
+  const second = subagentsSince(transcript, first.state);
+  assert.equal(second.output, 10);
+  assert.equal(second.agents, 2);
+});
+
 // ───────────────────────────────────────────── kept by the hooks, read by `hstack stats`
 
 test('the prompt hook and the gate record a turn — prompt, verdict, claim, tokens — and `hstack stats` reads them; in shadow mode nothing is sent back', () => {
@@ -208,7 +272,7 @@ test('the prompt hook and the gate record a turn — prompt, verdict, claim, tok
   const root = repo({ '.hstack.json': { replace: true, checks: [{ name: 'nobad', run: ['node', join(tools, 'check.js')] }] }, 'src/a.js': '// fine\n' });
   const transcript = join(tools, 't.jsonl');
   writeFileSync(transcript, `${JSON.stringify({ type: 'assistant', message: { id: 'old', usage: { input_tokens: 9e5, output_tokens: 9e5, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }, content: [] } })}\n`);
-  const turnSpend = `${JSON.stringify({ type: 'assistant', message: { id: 'm1', model: 'claude-opus-5-5', usage: { input_tokens: 5, output_tokens: 40, cache_read_input_tokens: 500, cache_creation_input_tokens: 10 }, content: [{ type: 'tool_use', name: 'Edit' }] } })}\n`;
+  const turnSpend = `${JSON.stringify({ type: 'assistant', message: { id: 'm1', model: 'claude-opus-5-5', usage: { input_tokens: 5, output_tokens: 40, cache_read_input_tokens: 500, cache_creation_input_tokens: 10 }, content: [{ type: 'tool_use', name: 'Edit' }, { type: 'tool_use', name: 'Bash', input: { command: 'npm test -- --watch=false\necho more' } }] } })}\n`;
   spawnSync(process.execPath, [BIN, 'on', '--session', 'r1'], { env });
   spawnSync(process.execPath, [BIN, 'on', '--session', 'r2'], { env });
 
@@ -232,6 +296,9 @@ test('the prompt hook and the gate record a turn — prompt, verdict, claim, tok
   assert.deepEqual(s1.files, ['src/a.js']);
   assert.deepEqual(s1.tokens, { input: 5, output: 40, cacheRead: 500, cacheWrite: 10 });
   assert.equal(s1.edits, 1);
+  assert.deepEqual(s1.commands, ['npm test -- --watch=false']);
+  assert.deepEqual(s1.lines, { added: 1, removed: 1 });
+  assert.equal(s1.mode, 'gate');
   assert.equal(s1.model, 'claude-opus-5-5');
   assert.equal(typeof s1.turnMs, 'number');
 
@@ -243,6 +310,12 @@ test('the prompt hook and the gate record a turn — prompt, verdict, claim, tok
   const s2 = JSON.parse(readFileSync(join(own, 'record', 'r2.jsonl'), 'utf8').trim().split('\n').at(-1));
   assert.equal(s2.gate.action, 'shadow');
   assert.equal(s2.gate.shadowOf, 'block');
+  assert.equal(s2.mode, 'shadow');
+  // The person's word, from the session's own shell.
+  const marked = spawnSync(process.execPath, [BIN, 'mark', 'wrong', 'the', 'regex', 'is', 'too', 'loose'], { cwd: root, encoding: 'utf8', env: { ...env, CLAUDE_CODE_SESSION_ID: 'r2' } });
+  assert.match(marked.stdout, /Marked wrong/);
+  const m = JSON.parse(readFileSync(join(own, 'record', 'r2.jsonl'), 'utf8').trim().split('\n').at(-1));
+  assert.deepEqual([m.t, m.mark, m.note], ['mark', 'wrong', 'the regex is too loose']);
 
   const out = run(['stats', '--json']);
   const s = JSON.parse(out.stdout);
@@ -250,4 +323,36 @@ test('the prompt hook and the gate record a turn — prompt, verdict, claim, tok
   assert.equal(s.falseDone.count, 2);
   assert.equal(s.root, root);
   assert.match(run(['stats', '--tasks']).stdout, /False "done"\s+2 of 2 claims/);
+});
+
+test('`hstack ab` runs the task in its own throwaway clone per run, under each gate mode, with hstack on for each session, and marks every run done as it stands', async () => {
+  const { abRun } = await import('../lib/ab.mjs');
+  const own = tmp('hstack-own-');
+  const tools = tmp('hstack-fake-');
+  const calls = join(tools, 'calls.jsonl');
+  // A stand-in for claude: says what it was asked, and where, then leaves a change behind.
+  write(tools, { claude: `#!/usr/bin/env node\nrequire('fs').appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd(), gate: process.env.HSTACK_GATE || '' }) + '\\n');\nrequire('fs').writeFileSync('changed.txt', 'x');\n` });
+  spawnSync('chmod', ['+x', join(tools, 'claude')]);
+  const root = repo({ 'a.txt': 'a\n' });
+  const env = { HSTACK_HOME: own, PATH: `${tools}:${process.env.PATH}` };
+  const r = await abRun({ cwd: root, task: 'do the thing', runs: 2, modes: ['gate', 'shadow'], parallel: 2, bin: BIN, env });
+  assert.equal(r.results.length, 4);
+  const seen = readFileSync(calls, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(seen.length, 4);
+  assert.deepEqual(seen.map((c) => c.gate).sort(), ['', '', 'shadow', 'shadow']);
+  for (const c of seen) {
+    assert.equal(c.args[0], '-p');
+    assert.equal(c.args.at(-1), 'do the thing');
+    assert.ok(c.args.includes('--dangerously-skip-permissions'));
+    assert.notEqual(c.cwd, root, 'never in the person\'s own checkout');
+  }
+  assert.equal(new Set(seen.map((c) => c.cwd)).size, 4, 'a clone each');
+  // hstack was on for each session, every run is marked done, and the clones are gone.
+  for (const x of r.results) {
+    assert.ok(readFileSync(join(own, 'sessions', x.session), 'utf8'));
+    const marks = readFileSync(join(own, 'record', `${x.session}.jsonl`), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.deepEqual(marks.map((m) => [m.t, m.mark]), [['mark', 'done']]);
+  }
+  for (const c of seen) assert.equal(spawnSync('test', ['-e', c.cwd]).status, 1);
+  assert.equal(sh(root, 'git', 'status', '--porcelain'), '');
 });
