@@ -335,6 +335,7 @@ test('the prompt hook and the gate record a turn — prompt, verdict, claim, tok
   assert.deepEqual(s1.tokens, { input: 5, output: 40, cacheRead: 500, cacheWrite: 10 });
   assert.equal(s1.edits, 1);
   assert.deepEqual(s1.commands, ['npm test -- --watch=false']);
+  assert.equal(s1.selfChecks, 1, 'it ran the tests itself');
   assert.deepEqual(s1.lines, { added: 1, removed: 1 });
   assert.equal(s1.mode, 'gate');
   assert.equal(s1.model, 'claude-opus-5-5');
@@ -362,6 +363,7 @@ test('the prompt hook and the gate record a turn — prompt, verdict, claim, tok
   assert.equal(s.falseDone.count, 2);
   assert.equal(s.root, root);
   assert.match(run(['stats', '--tasks']).stdout, /False "done"\s+2 of 2 claims/);
+  assert.match(run(['stats']).stdout, /Looked first\s+2 of 2 claims came after Claude ran checks itself — 2 of those were false all the same/);
 });
 
 test('a turn whose edits went into another worktree is checked there: the gate follows the work, not the folder the session started in', () => {
