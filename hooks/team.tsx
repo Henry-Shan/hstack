@@ -979,7 +979,9 @@ export async function teamRow($: Engine, table: Table, isTerminal: boolean, acro
   )
   const inner = Math.max(20, across - (isTerminal ? 1 : 0) - 4)
   // The brain itself: every session's card, this one's first, each field on its own labelled lines.
-  const sessions = t.isOn
+  // Alone in the room, this session's own card is for nobody: the box is its head line only.
+  const isAlone = t.isOn && t.peers.length === 0
+  const sessions = t.isOn && !isAlone
     ? [{ name: t.name, isMine: true, card: mine }, ...t.peers.map(name => ({ name, isMine: false, card: cards.get(name)?.card ?? BLANK }))].map(x => ({ ...x, lines: cardLines(x.card, inner - 2, x.isMine) }))
     : []
   return {
@@ -987,7 +989,7 @@ export async function teamRow($: Engine, table: Table, isTerminal: boolean, acro
       <Box key="team" flexDirection="column" borderStyle="round" borderDimColor paddingX={1} marginTop={1} marginLeft={isTerminal ? 1 : 0}>
         <Box key="team-head" flexDirection="row" gap={1}>
           <Box key="team-me" flexGrow={1}>
-            <Text dimColor>{t.isOn ? `shared brain · ${t.room}` : 'team'}</Text>
+            <Text dimColor wrap="truncate-end">{t.isOn ? `shared brain · ${t.room}${isAlone ? ' · nobody else yet' : ''}` : 'team'}</Text>
           </Box>
           {t.isOn ? button('team-invite', 'invite', 'invite') : button('team-host', 'host', 'host')}
           {t.isOn ? button('team-leave', 'leave', 'leave') : button('team-join', 'join', 'join')}
@@ -1013,15 +1015,10 @@ export async function teamRow($: Engine, table: Table, isTerminal: boolean, acro
             ))}
           </Box>
         ))}
-        {t.isOn && t.peers.length === 0 && (
-          <Box key="team-nobody" marginTop={1}>
-            <Text dimColor>nobody else yet — invite copies the way in</Text>
-          </Box>
-        )}
       </Box>
     ),
-    // The space above, the two edges, the head; per card a blank line, its name and its lines; the line for nobody.
-    count: 4 + sessions.reduce((n, x) => n + 2 + x.lines.length, 0) + (t.isOn && t.peers.length === 0 ? 2 : 0),
+    // The space above, the two edges, the head; per card a blank line, its name and its lines.
+    count: 4 + sessions.reduce((n, x) => n + 2 + x.lines.length, 0),
   }
 }
 

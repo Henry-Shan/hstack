@@ -47,7 +47,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { HstackCheck, HstackContext, HstackDoc, HstackJourney, HstackLive, HstackProject, HstackRun, HstackStageName, HstackStages, HstackTest } from '../types'
+import type { HstackCheck, HstackContext, HstackDoc, HstackJourney, HstackLive, HstackMetrics, HstackProject, HstackRun, HstackStageName, HstackStages, HstackTest } from '../types'
 
 import { managingContext } from './clm/prompts'
 import { HOST_WORDS, pieces, short } from './context'
@@ -69,6 +69,8 @@ const live = atom({ plugin: 'hstack', key: 'live' } as const, null, { shape: 'li
 const project = atom({ plugin: 'hstack', key: 'project' } as const, null, { shape: 'project-2' })
 const stages = atom({ plugin: 'hstack', key: 'stages' } as const, NO_STAGES, { shape: 'stages-4' })
 const usage = atom({ plugin: 'hstack', key: 'usage' } as const, null, { shape: 'usage-1' })
+/** The last seven days of the session record, a line's worth: `hstack stats --brief`. */
+const metrics = atom({ plugin: 'hstack', key: 'metrics' } as const, null, { shape: 'metrics-1' })
 const docs = atom({ plugin: 'hstack', key: 'docs' } as const, {}, { shape: 'docs-1' })
 const isPaused = atom({ plugin: 'hstack', key: 'isPaused' } as const, false)
 const isDismissed = atom({ plugin: 'hstack', key: 'isDismissed' } as const, false)
@@ -230,6 +232,36 @@ function parse(line: string): EngineEvent | undefined {
 
 const engine = ($: Engine) => `${$.plugin.root}/bin/hstack`
 
+/** The record's last seven days, read again: after a turn, and as hstack comes on. */
+async function refreshMetrics($: Engine): Promise<void> {
+  try {
+    const { stdout } = await $.process.run(['node', engine($), 'stats', '--all', '--since', '7d', '--brief'], { timeoutMs: 30_000 })
+    const read7 = JSON.parse(stdout.trim()) as HstackMetrics
+    await update($, metrics, () => read7)
+  } catch {
+    /* the row keeps what it had */
+  }
+}
+
+/** The metrics page, in the browser: drawn from the record, a file on this machine. */
+async function openMetrics($: Engine): Promise<string> {
+  try {
+    const { stdout } = await $.process.run(['node', engine($), 'stats', '--all', '--view'], { timeoutMs: 30_000 })
+    return `hstack metrics: ${stdout.trim()}`
+  } catch (err) {
+    return `hstack: the metrics page could not be made: ${err instanceof Error ? err.message : String(err)}`
+  }
+}
+
+/** The row's words: what matters first, so a narrow pane cuts the least of it. */
+function metricsLine(m: HstackMetrics | null): string {
+  if (m === null) return 'reading the record…'
+  if (m.tasks === 0) return 'no tasks yet'
+  const k = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(Math.round(n)))
+  const verified = m.verifiedRate === null ? '— verified' : `${Math.round(m.verifiedRate * 100)}% verified`
+  return `${verified} · ${m.falseDone}/${m.claims} false done · ${m.tasks} task${m.tasks === 1 ? '' : 's'} · ${k(m.tokens)} tok`
+}
+
 /** The pane's ✓ / ✗: the person's word on the task at hand, for the record; what it did, in a toast. */
 async function markTask($: Engine, mark: 'done' | 'wrong'): Promise<void> {
   try {
@@ -254,6 +286,7 @@ async function show($: Engine): Promise<void> {
  */
 async function switchOn($: Engine, on: boolean): Promise<void> {
   await update($, isOn, () => on)
+  if (on) void refreshMetrics($)
   // In the background: the voice's server and the sleep command are looked for
   // without holding up the switch, whose own writes come next.
   void switchVoice($, on)
@@ -1342,7 +1375,7 @@ export const register: Register = on => {
     await $.command.register({
       name: 'hstack',
       description: 'Switch hstack on in this session and show its pane; `off` switches it off, `pause` and `resume` its end-of-turn gate, `context` lets Claude edit its own context',
-      argumentHint: '[off|pause|resume|stats|stats all|mark done|mark wrong|context|context off|context undo|team host|team join <url> <secret>|team leave]',
+      argumentHint: '[off|pause|resume|stats|stats all|stats view|mark done|mark wrong|context|context off|context undo|team host|team join <url> <secret>|team leave]',
     })
     const started = await next(e)
     // A session being resumed, or the plugin reloaded, was already asked in.
@@ -1350,6 +1383,7 @@ export const register: Register = on => {
       void sync($)
       void meter($, true)
       void resumeTeam($)
+      void refreshMetrics($)
     }
     return started
   })
@@ -1374,6 +1408,8 @@ export const register: Register = on => {
     const asked = e.args.trim().split(/\s+/)
     if (asked[0]?.toLowerCase() === 'stats') {
       const wide = asked.slice(1).map(w => w.toLowerCase())
+      // `/hstack stats view`: the same record, drawn, in the browser.
+      if (wide.includes('view')) return { text: await openMetrics($) }
       const flags = [...(wide.includes('all') ? ['--all'] : []), ...(wide.includes('tasks') ? ['--tasks'] : []), ...wide.filter(w => /^\d+[hdw]$/.test(w)).flatMap(w => ['--since', w])]
       try {
         const { stdout, stderr } = await $.process.run(['node', engine($), 'stats', '--cwd', await $.session.cwd(), ...flags], { timeoutMs: 30_000 })
@@ -1488,6 +1524,8 @@ export const register: Register = on => {
 
   on('turn.complete', async ($, e, next) => {
     const completed = await next(e)
+    // The turn is in the record by now (the Stop hook wrote it): the pane's metrics read it again.
+    if (e.agentId === undefined && (await read($, isOn))) void refreshMetrics($)
     // Stopped mid-turn by the person: a stepping-in the record counts, hstack on here or not.
     if (e.agentId === undefined && e.isAborted) {
       void (async () => {
@@ -1777,6 +1815,7 @@ export const register: Register = on => {
     // Sized to the column the rows stand in: the rail, with the whole window.
     const voicing = voiceRows($, table, isTerminal, RAIL)
     const teaming = teamRow($, table, isTerminal, RAIL)
+    const metering = read($, metrics)
     const r = await read($, run)
     const paused = await read($, isPaused)
     const claudes = await read($, live)
@@ -2677,6 +2716,7 @@ export const register: Register = on => {
 
     const voiced = await voicing
     const teamed = await teaming
+    const last7 = await metering
     const rows = (
       <Box flexDirection="column">
         {stageRow('context', contextTone, contextLine, '')}
@@ -2694,17 +2734,38 @@ export const register: Register = on => {
           </Box>
         )}
         {voiced?.rows}
-        {/* Your word on the task at hand, one press: cleaner than reading it from your wording (lib/record.mjs marks). */}
-        <Box key="marks" flexDirection="row" gap={1} paddingLeft={isTerminal ? 3 : 0}>
-          <Box flexGrow={1}>
-            <Text dimColor>this task</Text>
+        {/* The record: the last seven days in a line (↗ draws all of it in the browser), and your word on the task at hand. */}
+        <Box key="record" flexDirection="column" marginTop={1} paddingLeft={isTerminal ? 3 : 0}>
+          <Box key="metrics" flexDirection="row">
+            <Box width={11} flexShrink={0}>
+              <Text dimColor>past week</Text>
+            </Box>
+            <Box flexGrow={1} flexShrink={1}>
+              <Text wrap="truncate-end">{metricsLine(last7)}</Text>
+            </Box>
+            <Button
+              key="metrics-view"
+              plain
+              onPress={() =>
+                void (async () => {
+                  $.ui.toast(await openMetrics($))
+                })()
+              }
+            >
+              <Text dimColor>{' ↗ '}</Text>
+            </Button>
           </Box>
-          <Button key="mark-done" plain onPress={() => void markTask($, 'done')}>
-            <Text dimColor>{' ✓ done '}</Text>
-          </Button>
-          <Button key="mark-wrong" plain onPress={() => void markTask($, 'wrong')}>
-            <Text dimColor>{' ✗ wrong '}</Text>
-          </Button>
+          <Box key="marks" flexDirection="row">
+            <Box width={11} flexShrink={0}>
+              <Text dimColor>this task</Text>
+            </Box>
+            <Button key="mark-done" plain onPress={() => void markTask($, 'done')}>
+              <Text dimColor>{'✓ done '}</Text>
+            </Button>
+            <Button key="mark-wrong" plain onPress={() => void markTask($, 'wrong')}>
+              <Text dimColor>{'  ✗ wrong '}</Text>
+            </Button>
+          </Box>
         </Box>
         {teamed?.rows}
       </Box>
@@ -2792,9 +2853,11 @@ export const register: Register = on => {
         {contextBar}
         {isTerminal && quiet('─'.repeat(Math.max(8, Math.min(across, 240))))}
         {rows}
+        {/* The card scrolls under the head: a hairline where it goes under, not a border cut off mid-way. */}
+        {isPinned && quiet('─'.repeat(Math.max(8, Math.min(across, 240))))}
       </Box>
     )
-    const headRows = (isTerminal ? 2 : overall !== '' ? 1 : 0) + (used !== null ? 1 : 0) + 3 + (hasBrowser ? 1 : 0) + (voiced?.count ?? 0) + 1 + (teamed?.count ?? 0)
+    const headRows = (isTerminal ? 2 : overall !== '' ? 1 : 0) + (used !== null ? 1 : 0) + 3 + (hasBrowser ? 1 : 0) + (voiced?.count ?? 0) + 3 + (teamed?.count ?? 0) + (isPinned ? 1 : 0)
     return (
       <Box flexDirection="column">
         {isPinned ? <Box height={headRows} /> : head}

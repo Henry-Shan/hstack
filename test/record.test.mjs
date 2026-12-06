@@ -465,6 +465,36 @@ test('files the person edits between turns — what Claude left, changed by nobo
   assert.equal(s.interventions.humanEdits, 1);
 });
 
+test('`hstack stats --view` draws the record as one page on this machine, and `--brief` is a line\'s worth for the pane', () => {
+  const own = tmp('hstack-own-');
+  const env = { ...process.env, HSTACK_HOME: own };
+  const root = repo({ 'a.txt': 'a\n' });
+  const run = (args, input) => spawnSync(process.execPath, [BIN, ...args], { cwd: root, encoding: 'utf8', input: input === undefined ? '' : JSON.stringify(input), env });
+  // Nothing recorded yet: the page still draws, and says so.
+  const empty = run(['stats', '--all', '--view', '--no-open']);
+  assert.equal(empty.status, 0);
+  const file = empty.stdout.trim();
+  assert.equal(file, join(own, 'stats.html'));
+  assert.match(readFileSync(file, 'utf8'), /No tasks yet/);
+  // One session with a task: the tiles, the chart and the table are there; nothing points off the machine.
+  const transcript = join(tmp('hstack-t-'), 't.jsonl');
+  writeFileSync(transcript, '');
+  run(['snapshot'], { session_id: 'v1', cwd: root, prompt: 'rewrite a.txt <b>now</b>', transcript_path: transcript });
+  write(root, { 'a.txt': 'b\n' });
+  run(['gate'], { session_id: 'v1', cwd: root, transcript_path: transcript, last_assistant_message: 'Done — a.txt is rewritten.', stop_hook_active: false });
+  run(['mark', 'done', '--session', 'v1']);
+  run(['stats', '--all', '--view', '--no-open']);
+  const page = readFileSync(file, 'utf8');
+  assert.match(page, /<h1>hstack metrics<\/h1>/);
+  assert.match(page, /Tasks by hour/);
+  assert.match(page, /rewrite a\.txt &lt;b&gt;now&lt;\/b&gt;/, 'titles are escaped');
+  assert.doesNotMatch(page, /<script src=|<link [^>]*href="http|https?:\/\/(?!www\.w3\.org)/, 'no network');
+  const brief = JSON.parse(run(['stats', '--all', '--brief']).stdout);
+  assert.equal(brief.tasks, 1);
+  assert.equal(brief.sessions, 1);
+  assert.ok('verifiedRate' in brief && 'falseDone' in brief && 'tokens' in brief);
+});
+
 test('`hstack ab` runs the task in its own throwaway clone per run, under each gate mode, with hstack on for each session, and marks every run done as it stands', async () => {
   const { abRun } = await import('../lib/ab.mjs');
   const own = tmp('hstack-own-');

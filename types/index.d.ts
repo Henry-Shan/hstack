@@ -225,6 +225,19 @@ export type HstackContext = {
   turns?: { n: number; role: string; tokens: number; says: string; isNote?: true }[]
 }
 
+/** The session record's last seven days, a line's worth: `hstack stats --all --since 7d --brief`. */
+export type HstackMetrics = {
+  tasks: number
+  finished: number
+  verified: number
+  verifiedRate: number | null
+  falseDone: number
+  claims: number
+  interventions: number
+  tokens: number
+  sessions: number
+}
+
 export type HstackUsage = {
   /** 0 to 100. */
   percent: number
@@ -331,6 +344,7 @@ declare module 'claude-code' {
       project: Shaped<HstackProject | null>
       stages: Shaped<HstackStages>
       usage: Shaped<HstackUsage | null>
+      metrics: Shaped<HstackMetrics | null>
       /** Every layer read so far, by absolute path. */
       docs: Shaped<Record<string, HstackDoc>>
       isPaused: boolean
