@@ -374,6 +374,7 @@ function cardText(name: string, k: Card): string {
   if (k.goal === '' && k.said !== '') lines.push(`last said: ${oneLine(k.said, 500)}`)
   if (k.files.length > 0) lines.push(`files: ${k.files.join(', ')}`)
   for (const w of clashes(k)) lines.push(`⚠ ${name} ${w.long}`)
+  if (lines.length === 1) lines.push('(joined; nothing on its card yet)')
   return lines.join('\n')
 }
 
@@ -756,6 +757,29 @@ async function press($: Engine, what: 'host' | 'join' | 'invite' | 'leave'): Pro
   }
 }
 
+/** The labelled lines of one card in the pane, cut to `width`: what Claude wrote, where git puts it, and where it meets this session. */
+function cardLines(k: Card, width: number, isMine: boolean): { label: string; text: string; tone?: 'warning' | 'claude' | 'dim' }[] {
+  const LABEL = 8
+  const room = Math.max(10, width - LABEL)
+  const out: { label: string; text: string; tone?: 'warning' | 'claude' | 'dim' }[] = []
+  const field = (label: string, text: string, most: number, tone?: 'warning' | 'claude' | 'dim') => {
+    if (text.trim() === '') return
+    wrapLines(oneLine(text, 2000), room, most).forEach((line, i) => out.push({ label: i === 0 ? label : '', text: line, ...(tone !== undefined ? { tone } : {}) }))
+  }
+  const where = [k.branch, k.worktree !== '' ? (k.worktree.split('/').pop() ?? '') : '', k.files.length > 0 ? `${k.files.length} file${k.files.length === 1 ? '' : 's'} changed` : ''].filter(Boolean).join(' · ')
+  field('where', where, 1, 'dim')
+  field('goal', k.goal, 2)
+  field('doing', k.doing, 2)
+  field('next', k.next, 1)
+  for (const d of k.decisions.slice(0, 3)) field('decided', d, 1)
+  if (k.decisions.length > 3) field('', `and ${k.decisions.length - 3} more decided`, 1, 'dim')
+  for (const n of k.needs.slice(0, 2)) field('needs', n, 1, 'claude')
+  if (k.goal === '') field('asked', k.asked, 1, 'dim')
+  if (!isMine) for (const w of clashes(k)) field('⚠', w.short, 1, 'warning')
+  if (out.length === 0) out.push({ label: '', text: isMine ? 'nothing on your card yet' : 'joined; nothing on its card yet', tone: 'dim' })
+  return out
+}
+
 export async function teamRow($: Engine, table: Table, isTerminal: boolean, across: number): Promise<{ rows: RenderChildren; count: number } | null> {
   const t = await read($, team)
   const { Box, Button, Text } = table
@@ -765,97 +789,50 @@ export async function teamRow($: Engine, table: Table, isTerminal: boolean, acro
     </Button>
   )
   const inner = Math.max(20, across - (isTerminal ? 1 : 0) - 4)
-  const fit = (text: string, most: number, indent = 0) => wrapLines(oneLine(text, 2000), Math.max(10, inner - indent), most)
-  const place = (k: Card) => [k.branch, k.files.length > 0 ? `${k.files.length} file${k.files.length === 1 ? '' : 's'}` : ''].filter(Boolean).join(' · ')
-  // Each teammate's card, as lines already cut to the box: what it is on, the step, where it meets this session, what it needs.
-  const teammates = (t.isOn ? t.peers : []).map(name => {
-    const k = cards.get(name)?.card ?? BLANK
-    const about = k.goal !== '' ? k.goal : k.asked
-    return {
-      name,
-      place: place(k),
-      about: about !== '' ? fit(about, 2, 2) : [],
-      doing: k.doing !== '' ? fit(`doing: ${k.doing}`, 1, 2) : [],
-      warn: clashes(k).map(w => fit(`⚠ ${w.short}`, 1, 2)[0] as string),
-      needs: k.needs.slice(0, 2).map(n => fit(`? ${n}`, 1, 2)[0] as string),
-    }
-  })
-  const own = t.isOn && mine.goal !== '' ? fit(mine.goal, 1) : []
-  const lines = (m: (typeof teammates)[number]) => 1 + m.about.length + m.doing.length + m.warn.length + m.needs.length
-  // Its own box: this session and the buttons, then each teammate's card.
+  // The brain itself: every session's card, this one's first, each field on its own labelled lines.
+  const sessions = t.isOn
+    ? [{ name: t.name, isMine: true, card: mine }, ...t.peers.map(name => ({ name, isMine: false, card: cards.get(name)?.card ?? BLANK }))].map(x => ({ ...x, lines: cardLines(x.card, inner - 2, x.isMine) }))
+    : []
   return {
     rows: (
       <Box key="team" flexDirection="column" borderStyle="round" borderDimColor paddingX={1} marginTop={1} marginLeft={isTerminal ? 1 : 0}>
         <Box key="team-head" flexDirection="row" gap={1}>
-          <Box key="team-me" flexGrow={1} gap={2}>
-            {t.isOn ? (
-              <Text bold color="claude">
-                {t.name}
-              </Text>
-            ) : (
-              <Text dimColor>team</Text>
-            )}
-            {t.isOn && place(mine) !== '' && (
-              <Text dimColor wrap="truncate-end">
-                {place(mine)}
-              </Text>
-            )}
+          <Box key="team-me" flexGrow={1}>
+            <Text dimColor>{t.isOn ? `shared brain · ${t.room}` : 'team'}</Text>
           </Box>
           {t.isOn ? button('team-invite', 'invite', 'invite') : button('team-host', 'host', 'host')}
           {t.isOn ? button('team-leave', 'leave', 'leave') : button('team-join', 'join', 'join')}
         </Box>
-        {own.map((l, i) => (
-          <Text key={`team-own-${i}`} dimColor>
-            {l}
-          </Text>
-        ))}
-        {t.isOn && (
-          <Box key="team-rule">
-            <Text dimColor>{'─'.repeat(inner)}</Text>
-          </Box>
-        )}
-        {t.isOn && teammates.length === 0 && (
-          <Box key="team-nobody">
-            <Text dimColor>nobody else yet</Text>
-          </Box>
-        )}
-        {teammates.map(m => (
-          <Box key={`team-card-${m.name}`} flexDirection="column">
+        {sessions.map(x => (
+          <Box key={`team-card-${x.name}`} flexDirection="column" marginTop={1}>
             <Box flexDirection="row" gap={1}>
-              <Text color="success">●</Text>
-              <Text bold>{m.name}</Text>
-              {m.place !== '' && (
-                <Text dimColor wrap="truncate-end">
-                  {` ${m.place}`}
-                </Text>
-              )}
+              <Text color={x.isMine ? 'claude' : 'success'}>●</Text>
+              <Text bold color={x.isMine ? 'claude' : undefined}>
+                {x.name}
+              </Text>
+              {x.isMine && <Text dimColor>(you)</Text>}
             </Box>
-            <Box flexDirection="column" paddingLeft={2}>
-              {m.about.map((l, i) => (
-                <Text key={`a${i}`}>{l}</Text>
-              ))}
-              {m.doing.map((l, i) => (
-                <Text key={`d${i}`} dimColor>
-                  {l}
+            {x.lines.map((l, i) => (
+              <Box key={`l${i}`} flexDirection="row" paddingLeft={2}>
+                <Box width={8} flexShrink={0}>
+                  <Text dimColor>{l.label}</Text>
+                </Box>
+                <Text color={l.tone === 'warning' ? 'warning' : l.tone === 'claude' ? 'claude' : undefined} dimColor={l.tone === 'dim'}>
+                  {l.text}
                 </Text>
-              ))}
-              {m.warn.map((l, i) => (
-                <Text key={`w${i}`} color="warning">
-                  {l}
-                </Text>
-              ))}
-              {m.needs.map((l, i) => (
-                <Text key={`n${i}`} color="claude">
-                  {l}
-                </Text>
-              ))}
-            </Box>
+              </Box>
+            ))}
           </Box>
         ))}
+        {t.isOn && t.peers.length === 0 && (
+          <Box key="team-nobody" marginTop={1}>
+            <Text dimColor>nobody else yet — invite copies the way in</Text>
+          </Box>
+        )}
       </Box>
     ),
-    // The space above, the two edges, the head, this session's goal, the rule, and each card's lines (or the one for nobody).
-    count: 4 + (t.isOn ? own.length + 1 + Math.max(1, teammates.reduce((n, m) => n + lines(m), 0)) : 0),
+    // The space above, the two edges, the head; per card a blank line, its name and its lines; the line for nobody.
+    count: 4 + sessions.reduce((n, x) => n + 2 + x.lines.length, 0) + (t.isOn && t.peers.length === 0 ? 2 : 0),
   }
 }
 

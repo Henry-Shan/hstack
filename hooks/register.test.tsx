@@ -1681,11 +1681,37 @@ test('the shared brain: the rules and every card after the next prompt, once; a 
   const card = JSON.parse((own?.text ?? '').slice('[brain] '.length)) as { repo: string; branch: string; files: string[]; asked: string }
   expect(card).toMatchObject({ repo: 'github.com/acme/app', branch: 'reset-email', files: ['api/routes.ts', 'email/reset.ts'], asked: 'anything new?' })
 
-  // The pane: bob's card with the overlap and his need.
+  // The pane is the brain itself: each card's fields under their labels, bob's overlap and need among them.
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   const all = await texts(ui)
-  expect(all.some(t => t === '⚠ same files: api/routes.ts')).toBe(true)
-  expect(all.some(t => t === '? @tiger leave api/routes.ts to me')).toBe(true)
+  expect(all.some(t => t.startsWith('shared brain · main'))).toBe(true)
+  for (const label of ['where', 'goal', 'doing', 'decided', 'needs', '⚠']) expect(all.includes(label)).toBe(true)
+  expect(all.some(t => t === 'reset-api · app-reset · 2 files changed')).toBe(true)
+  expect(all.some(t => t === 'POST /reset returns { token }')).toBe(true)
+  expect(all.some(t => t === 'same files: api/routes.ts')).toBe(true)
+  expect(all.some(t => t === '@tiger leave api/routes.ts to me')).toBe(true)
+  // This session's own card is in it too.
+  expect(all.some(t => t === '(you)')).toBe(true)
+  expect(all.some(t => t === 'reset-email · app-email · 2 files changed')).toBe(true)
+  await ui.unmount()
+})
+
+test('a teammate who has just joined, with nothing on its card, is shown and handed as such — not as an empty card', async ($, on) => {
+  const seen = host(on, argv => (argv[0] === 'curl' ? sse({ id: 6, room: 'main', from: 'bob', text: `[brain] ${JSON.stringify({})}`, ts: 1 }) : PASSING))
+  relayHub(on)
+  const submitted: { context: readonly string[] }[] = []
+  on('prompt.submit', (_, e) => {
+    submitted.push({ context: e.context ?? [] })
+    return { text: e.text }
+  })
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__hstack__${e.name}` } }) as never)
+  await begin($, seen)
+  await $.command.run({ ...COMMAND, args: 'team join http://10.0.0.2:8790 s3cret-Key main' })
+  await seen.settle()
+  await $.prompt.submit({ text: 'hi' } as never)
+  expect(submitted[0]?.context.join('\n')).toContain('## bob\n(joined; nothing on its card yet)')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await texts(ui)).some(t => t === 'joined; nothing on its card yet')).toBe(true)
   await ui.unmount()
 })
 
