@@ -1468,14 +1468,16 @@ function relayHub(on: On) {
   const asked: { path: string; method: string; auth?: string; body?: string }[] = []
   // Who the hub says is listening; a session that joins is added by the test that needs it.
   const peers = ['bob']
+  // What the room already holds, as its history route answers.
+  const history: object[] = [{ id: 5, room: 'main', from: 'bob', text: 'old', ts: 0 }]
   on('http.fetch', (_, e) => {
     const url = new URL(e.url)
     const headers = (e.init?.headers ?? {}) as Record<string, string>
     asked.push({ path: url.pathname + url.search, method: e.init?.method ?? 'GET', ...(headers.authorization ? { auth: headers.authorization } : {}), ...(typeof e.init?.body === 'string' ? { body: e.init.body } : {}) })
-    const text = url.pathname.endsWith('/peers') ? JSON.stringify({ peers }) : url.pathname.endsWith('/messages') && e.init?.method === 'POST' ? JSON.stringify({ id: 8 }) : JSON.stringify([{ id: 5, room: 'main', from: 'bob', text: 'old', ts: 0 }])
+    const text = url.pathname.endsWith('/peers') ? JSON.stringify({ peers }) : url.pathname.endsWith('/messages') && e.init?.method === 'POST' ? JSON.stringify({ id: 8 }) : JSON.stringify(history)
     return { value: { status: 200, ok: true, headers: {}, text } }
   })
-  return { asked, peers }
+  return { asked, peers, history }
 }
 
 const sse = (...msgs: object[]) => ': connected\n\n' + msgs.map(m => `id: 1\ndata: ${JSON.stringify(m)}\n\n`).join('')
@@ -1677,6 +1679,24 @@ test('a long message in the room is wrapped to the pane, a few lines at most, it
   expect(lines[0]?.startsWith('Repo survey for the papers:')).toBe(true)
   expect(lines[2]?.endsWith('…')).toBe(true)
   expect(all.some(t => t.includes('END') || t.includes('**') || t.includes('[status]'))).toBe(false)
+  await ui.unmount()
+})
+
+test('after a reload the room’s conversation is read again, so the pane does not start empty', async ($, on) => {
+  const seen = host(on, argv => (argv[0] === 'curl' ? sse() : PASSING))
+  const hub = relayHub(on)
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__hstack__${e.name}` } }) as never)
+  await begin($, seen)
+  await $.command.run({ ...COMMAND, args: 'team join http://10.0.0.2:8790 s3cret-Key main' })
+  await seen.settle()
+  // Said in the room while this session's module was being loaded again: it only comes back from the history.
+  hub.history.push({ id: 6, room: 'main', from: 'bob', text: 'Repo survey for the 8 papers.', ts: 1 })
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await seen.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const all = await texts(ui)
+  expect(all.some(t => t === 'Repo survey for the 8 papers.')).toBe(true)
+  expect(all.some(t => t.startsWith('no messages yet'))).toBe(false)
   await ui.unmount()
 })
 

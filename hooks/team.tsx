@@ -169,6 +169,20 @@ async function refreshPeers($: Engine, c: Config): Promise<void> {
 // ── listening
 
 /** A teammate's message, handed to Claude as a turn of its own, or into the running one. */
+/**
+ * The room as it stands, from its recent messages: the conversation and each
+ * teammate's latest status. Statuses up to `seen` were handed to Claude already.
+ */
+function seed(c: Config, recent: readonly Message[], seen: number): void {
+  statuses = new Map()
+  feed = []
+  attachedUpTo = seen
+  for (const m of recent) {
+    if (m.from !== c.name) keepStatus(m)
+    addToFeed(m)
+  }
+}
+
 /** A status message, kept as its sender's latest; false for any other message. */
 function keepStatus(m: Message): boolean {
   if (!m.text.startsWith(STATUS)) return false
@@ -373,13 +387,7 @@ async function join($: Engine, c: Config): Promise<string> {
     // Teammates' statuses already in the room are this session's start on what is going on.
     const recent = (await hub($, c, `/rooms/${c.room}/messages?limit=200`)) as Message[]
     const lastId = recent.at(-1)?.id ?? 0
-    statuses = new Map()
-    attachedUpTo = 0
-    feed = []
-    for (const m of recent) {
-      if (m.from !== c.name) keepStatus(m)
-      addToFeed(m)
-    }
+    seed(c, recent, 0)
     secretHeld = c.secret
     await settle($, () => update($, team, () => ({ isOn: true, url: c.url, room: c.room, name: c.name, peers: [], lastId })))
   } catch (err) {
@@ -536,6 +544,13 @@ export async function resumeTeam($: Engine): Promise<void> {
   if (!isAnimal(c.name)) {
     await join($, { ...c, name: await freeAnimal($, []) })
     return
+  }
+  // A reload empties this module: the room's conversation and statuses are read again,
+  // and what Claude was already handed before it is not handed again.
+  try {
+    seed(c, (await hub($, c, `/rooms/${c.room}/messages?limit=200`)) as Message[], (await read($, team)).lastId)
+  } catch {
+    // The hub is away: the listener reconnects, and what comes after shows.
   }
   await addTools($)
   $.clock.after(0, () => listen($, c))
