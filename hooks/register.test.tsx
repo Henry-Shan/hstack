@@ -1970,6 +1970,15 @@ test('the pane marks the task at hand with one press — ✓ done or ✗ wrong �
   await ui.unmount()
 })
 
+test('a turn the person stopped mid-way is recorded as stepping in', async ($, on) => {
+  const seen = host(on, () => PASSING)
+  await begin($, seen)
+  await $.turn.complete({ turnId: 't9', answer: '', durationMs: 900, isAborted: true, reason: 'aborted' })
+  await seen.settle()
+  const ran = seen.ran.filter(a => a.includes('interrupt')).at(-1) ?? []
+  expect(ran.slice(ran.indexOf('interrupt'))).toEqual(['interrupt', '--session', 's1', '--cwd', '/repo'])
+})
+
 test('/hstack team join with nothing saved and nothing given says how, and touches nothing', async ($, on) => {
   const seen = host(on, () => PASSING)
   const hub = relayHub(on)

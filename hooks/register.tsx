@@ -1488,6 +1488,16 @@ export const register: Register = on => {
 
   on('turn.complete', async ($, e, next) => {
     const completed = await next(e)
+    // Stopped mid-turn by the person: a stepping-in the record counts, hstack on here or not.
+    if (e.agentId === undefined && e.isAborted) {
+      void (async () => {
+        try {
+          await $.process.run(['node', engine($), 'interrupt', '--session', await $.session.id(), '--cwd', await $.session.cwd()], { timeoutMs: 10_000 })
+        } catch {
+          /* a record not kept is a turn not slowed */
+        }
+      })()
+    }
     // A new reply to read, and the voice's server may have come or gone.
     if (e.agentId === undefined && (await read($, isOn))) void look($)
     // The room hears what this session was asked and what it said.

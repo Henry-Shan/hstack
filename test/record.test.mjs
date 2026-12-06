@@ -410,6 +410,39 @@ test('edits made with the shell are followed too: `cd <worktree> && …` and `gi
   assert.deepEqual(stop.files, ['src/a.js']);
 });
 
+test('every session is recorded — one hstack is not on in too: no gate, nothing written into its repository, changes read from git — until `hstack record off`', () => {
+  const own = tmp('hstack-own-');
+  const env = { ...process.env, HSTACK_HOME: own };
+  const root = repo({ 'a.txt': 'a\n', 'b.txt': 'b\n' });
+  const run = (args, input) => spawnSync(process.execPath, [BIN, ...args], { cwd: root, encoding: 'utf8', input: input === undefined ? '' : JSON.stringify(input), env });
+  const transcript = join(tmp('hstack-t-'), 't.jsonl');
+  writeFileSync(transcript, '');
+  // Not switched on: the prompt hook and the gate say nothing, and leave the repository as it was.
+  assert.equal(run(['snapshot'], { session_id: 'u1', cwd: root, prompt: 'tidy a.txt', transcript_path: transcript }).stdout, '');
+  write(root, { 'a.txt': 'tidied\n', 'new.txt': 'n\n' });
+  appendFileSync(transcript, `${JSON.stringify({ type: 'assistant', message: { id: 'm1', usage: { input_tokens: 3, output_tokens: 30, cache_read_input_tokens: 300, cache_creation_input_tokens: 0 }, content: [] } })}\n`);
+  assert.equal(run(['gate'], { session_id: 'u1', cwd: root, transcript_path: transcript, last_assistant_message: 'Done — a.txt is tidied.', stop_hook_active: false }).stdout, '');
+  const lines = readFileSync(join(own, 'record', 'u1.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual(lines.map((l) => l.t), ['prompt', 'stop']);
+  assert.equal(lines[0].watched, false);
+  assert.equal(lines[1].gate, null);
+  assert.equal(lines[1].mode, 'off');
+  assert.deepEqual(lines[1].files, ['a.txt', 'new.txt']);
+  assert.equal(lines[1].tokens.output, 30);
+  assert.equal(spawnSync('test', ['-e', join(root, '.git', 'hstack')]).status, 1, 'nothing of hstack in the repository');
+  const s = JSON.parse(run(['stats', '--json']).stdout);
+  assert.deepEqual(s.watched, { on: 0, off: 1 });
+  assert.equal(s.tasks.total, 1);
+  // Interrupted mid-turn: counted as stepping in.
+  spawnSync(process.execPath, [BIN, 'interrupt', '--session', 'u1'], { cwd: root, env });
+  assert.equal(JSON.parse(run(['stats', '--json']).stdout).interventions.interrupts, 1);
+  // Off: nothing more is recorded for sessions hstack is not on in.
+  assert.match(run(['record', 'off']).stdout, /Recording only sessions hstack is switched on in/);
+  run(['snapshot'], { session_id: 'u2', cwd: root, prompt: 'anything' });
+  assert.equal(spawnSync('test', ['-e', join(own, 'record', 'u2.jsonl')]).status, 1);
+  assert.match(run(['record', 'on']).stdout, /Recording every session/);
+});
+
 test('`hstack ab` runs the task in its own throwaway clone per run, under each gate mode, with hstack on for each session, and marks every run done as it stands', async () => {
   const { abRun } = await import('../lib/ab.mjs');
   const own = tmp('hstack-own-');
