@@ -122,7 +122,7 @@ function host(on: On, stream: (argv: readonly string[]) => string, project: obje
   const statuses: (string | undefined)[] = []
   const opened: string[] = []
   const opens: { columns?: number; placement?: string; focus?: true }[] = []
-  const answers = { journeys: 'null', project: JSON.stringify(project), sleep: '', tailscale: '', openHubs: '0\n', clipboard: '', git: '', toplevel: '' }
+  const answers = { journeys: 'null', project: JSON.stringify(project), sleep: '', tailscale: '', openHubs: '0\n', clipboard: '', git: '', toplevel: '', merge: '', stats: '' }
   const keeping = { fails: false }
   on('command.register', () => ({ value: { command: 'hstack' } }))
   // Whether a surface draws the pane: it does, unless a test says why not —
@@ -210,7 +210,7 @@ function host(on: On, stream: (argv: readonly string[]) => string, project: obje
     ran.push(e.argv)
     stdins.push(e.init?.stdin)
     if (e.argv.join(' ').includes('echo "top=')) gitAt.push(e.init?.cwd)
-    const stdout = e.argv.includes('journeys') ? answers.journeys : e.argv.includes('project') ? answers.project : e.argv.includes('keep') ? '/backups/copy' : e.argv.join(' ').includes('command -v cc-sleep') ? answers.sleep : e.argv.join(' ').includes('id -un') ? 'me@mac\n' : e.argv.join(' ').includes('tailscale ip') ? answers.tailscale : e.argv.join(' ').includes('lsof -nP') ? answers.openHubs : e.argv[0] === 'pbpaste' ? answers.clipboard : e.argv.join(' ').includes('echo "top=') ? answers.git : e.argv.join(' ').includes('--show-toplevel') ? answers.toplevel : ''
+    const stdout = e.argv.includes('journeys') ? answers.journeys : e.argv.includes('project') ? answers.project : e.argv.includes('keep') ? '/backups/copy' : e.argv.join(' ').includes('command -v cc-sleep') ? answers.sleep : e.argv.join(' ').includes('id -un') ? 'me@mac\n' : e.argv.join(' ').includes('tailscale ip') ? answers.tailscale : e.argv.join(' ').includes('lsof -nP') ? answers.openHubs : e.argv[0] === 'pbpaste' ? answers.clipboard : e.argv.includes('merge-check') ? answers.merge : e.argv.includes('stats') ? answers.stats : e.argv.join(' ').includes('echo "top=') ? answers.git : e.argv.join(' ').includes('--show-toplevel') ? answers.toplevel : ''
     const exitCode = e.argv.includes('keep') && keeping.fails ? 1 : 0
     return { value: { exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
@@ -1513,7 +1513,7 @@ test('/hstack team join: saved owner-only, listened to with the secret kept off 
   expect(hub.asked.filter(a => a.path.startsWith('/rooms')).every(a => a.auth === 'Bearer s3cret-Key')).toBe(true)
   // Nothing from the room starts a turn: a teammate is read, not heard.
   expect(submitted).toEqual([])
-  expect(registered.sort()).toEqual(['brain_read', 'brain_update'])
+  expect(registered.sort()).toEqual(['brain_claim', 'brain_merge_check', 'brain_read', 'brain_release', 'brain_update'])
 
   // This session's card went to the room as it joined; Claude's words go on it with brain_update.
   const posts = () => hub.asked.filter(a => a.method === 'POST').map(a => JSON.parse(a.body ?? '{}') as { from: string; text: string })
@@ -1696,6 +1696,119 @@ test('the shared brain: the rules and every card after the next prompt, once; a 
   await ui.unmount()
 })
 
+test('claims: a piece another session holds is refused, naming who and why; a free one is taken and published; released as done it goes on the card with its branch and commit, dropped it becomes a dead end', async ($, on) => {
+  const now = Date.now()
+  const bobCard = {
+    goal: 'Password reset',
+    repo: 'github.com/acme/app',
+    branch: 'reset-api',
+    base: 'main',
+    ahead: 2,
+    claims: [{ id: 'bob-1', what: 'the reset API endpoint', files: ['api/'], since: now - 5 * 60000, until: now + 25 * 60000 }],
+    done: [{ what: 'the reset email template', branch: 'reset-api', head: 'abc123', at: now - 60000 }],
+  }
+  const seen = host(on, argv => (argv[0] === 'curl' ? sse({ id: 6, room: 'main', from: 'bob', text: `[brain] ${JSON.stringify(bobCard)}`, ts: 1 }) : PASSING))
+  const hub = relayHub(on)
+  const submitted: { context: readonly string[] }[] = []
+  on('prompt.submit', (_, e) => {
+    submitted.push({ context: e.context ?? [] })
+    return { text: e.text }
+  })
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__hstack__${e.name}` } }) as never)
+  seen.answers.git = 'top=/w/app-email\nhost=mac1\nbranch=reset-email\nhead=def456\nremote=https://github.com/acme/app.git\ncommon=/repo/.git\nbase=origin/main\nahead=1\nfile=email/send.ts\n'
+  await begin($, seen)
+  await $.command.run({ ...COMMAND, args: 'team join http://10.0.0.2:8790 s3cret-Key main' })
+  await seen.settle()
+  const call = async (tool: string, args: object) => JSON.stringify(await $.tool.call({ tool: `mcp__hstack__${tool}`, ...args } as never))
+  const card = () => JSON.parse((JSON.parse(hub.asked.filter(a => a.method === 'POST').at(-1)?.body ?? '{}') as { text: string }).text.slice('[brain] '.length)) as {
+    claims: { what: string; files: string[]; until: number }[]
+    done: { what: string; branch: string; head: string }[]
+    deadEnds: string[]
+  }
+
+  // The same files bob holds, in other words: refused, with who holds it.
+  const taken = await call('brain_claim', { what: 'rate limit the reset route', files: ['api/reset.ts'] })
+  expect(taken).toContain('bob already holds \\"the reset API endpoint\\"')
+  expect(taken).toContain('the same files (api/reset.ts)')
+  // Work bob already finished: refused, pointing at where it is.
+  expect(await call('brain_claim', { what: 'reset email template' })).toContain('bob already finished \\"the reset email template\\" on branch reset-api at abc123')
+  // A free piece: taken, and on this session's card, held for a while.
+  expect(await call('brain_claim', { what: 'the sender that mails reset links', files: ['email/send.ts'] })).toContain('Claimed \\"the sender that mails reset links\\"')
+  const held = card().claims
+  expect(held.map(c => c.what)).toEqual(['the sender that mails reset links'])
+  expect(held[0]?.until).toBeGreaterThan(Date.now() + 20 * 60000)
+
+  // The next prompt hands Claude bob's claim and finished work.
+  await $.prompt.submit({ text: 'go on' } as never)
+  const told = submitted.at(-1)?.context.join('\n') ?? ''
+  expect(told).toContain('taking: the reset API endpoint (api/)')
+  expect(told).toContain('finished: the reset email template (branch reset-api at abc123)')
+  expect(told).toContain('brain_claim')
+
+  // Released as done: off the claims, onto the finished list with branch and commit.
+  expect(await call('brain_release', { what: 'the sender that mails reset links', outcome: 'done' })).toContain('as done')
+  expect(card().claims).toEqual([])
+  expect(card().done[0]).toMatchObject({ what: 'the sender that mails reset links', branch: 'reset-email', head: 'def456' })
+  // Dropped with a why: a dead end for the team.
+  await call('brain_claim', { what: 'retry queue for failed mails' })
+  await call('brain_release', { what: 'retry queue for failed mails', outcome: 'dropped', note: 'the mailer already retries 3 times' })
+  expect(card().deadEnds[0]).toBe('retry queue for failed mails: the mailer already retries 3 times')
+
+  // The pane shows bob's claim and finished work under their labels.
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const all = await texts(ui)
+  for (const label of ['taking', 'finished']) expect(all.includes(label)).toBe(true)
+  expect(all.some(t => t === 'the reset API endpoint · api/')).toBe(true)
+  await ui.unmount()
+})
+
+test('a claim that lapsed blocks nobody, and two claims on the same work: the earlier one stands and the later one is told to give way', async ($, on) => {
+  const now = Date.now()
+  const old = { repo: 'github.com/acme/app', claims: [{ id: 'bob-0', what: 'dark mode toggle', files: ['ui/theme.ts'], since: now - 90 * 60000, until: now - 60000 }] }
+  const seen = host(on, argv => (argv[0] === 'curl' ? sse({ id: 6, room: 'main', from: 'bob', text: `[brain] ${JSON.stringify(old)}`, ts: 1 }) : PASSING))
+  const hub = relayHub(on)
+  const submitted: { context: readonly string[] }[] = []
+  on('prompt.submit', (_, e) => {
+    submitted.push({ context: e.context ?? [] })
+    return { text: e.text }
+  })
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__hstack__${e.name}` } }) as never)
+  seen.answers.git = 'top=/w/app\nhost=mac1\nbranch=dark\nremote=https://github.com/acme/app.git\ncommon=/w/app/.git\nbase=origin/main\nahead=0\n'
+  await begin($, seen)
+  await $.command.run({ ...COMMAND, args: 'team join http://10.0.0.2:8790 s3cret-Key main' })
+  await seen.settle()
+  expect(JSON.stringify(await $.tool.call({ tool: 'mcp__hstack__brain_claim', what: 'the dark mode toggle', files: ['ui/theme.ts'] } as never))).toContain('Claimed')
+  // bob claims it too, just after: his stream comes again with the later claim.
+  hub.history.push({ id: 9, room: 'main', from: 'bob', ts: 2, text: `[brain] ${JSON.stringify({ repo: 'github.com/acme/app', claims: [{ id: 'bob-2', what: 'dark mode toggle', files: ['ui/theme.ts'], since: Date.now() + 1000, until: Date.now() + 30 * 60000 }] })}` })
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await seen.settle()
+  await $.prompt.submit({ text: 'status?' } as never)
+  expect(submitted.at(-1)?.context.join('\n')).toContain('⚠ bob claimed "dark mode toggle" after you claimed "the dark mode toggle" — the same files (ui/theme.ts): yours stands')
+})
+
+test('brain_merge_check merges this branch with the teammates\' branches that have work of their own, says what it found, and puts it on the card', async ($, on) => {
+  const card = { repo: 'github.com/acme/app', branch: 'reset-api', base: 'main', ahead: 2 }
+  const idle = { repo: 'github.com/acme/app', branch: 'main', base: 'main', ahead: 0 }
+  const seen = host(on, argv => (argv[0] === 'curl' ? sse({ id: 6, room: 'main', from: 'bob', text: `[brain] ${JSON.stringify(card)}`, ts: 1 }, { id: 7, room: 'main', from: 'carol', text: `[brain] ${JSON.stringify(idle)}`, ts: 2 }) : PASSING))
+  const hub = relayHub(on)
+  hub.peers.push('carol')
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__hstack__${e.name}` } }) as never)
+  seen.answers.git = 'top=/w/app-email\nhost=mac1\nbranch=reset-email\nremote=https://github.com/acme/app.git\ncommon=/repo/.git\nbase=origin/main\nahead=1\n'
+  seen.answers.merge = JSON.stringify({ ok: false, base: 'main', branches: ['reset-email', 'reset-api'], merged: ['reset-email', 'reset-api'], head: 'f00d', checks: [{ name: 'test', state: 'failed' }], failed: ['test'], tails: { test: ['TypeError: token is undefined'] } })
+  await begin($, seen)
+  await $.command.run({ ...COMMAND, args: 'team join http://10.0.0.2:8790 s3cret-Key main' })
+  await seen.settle()
+  const said = JSON.stringify(await $.tool.call({ tool: 'mcp__hstack__brain_merge_check' } as never))
+  // Its own branch and bob's, not carol's, who has nothing of her own on main.
+  expect(said).toContain('✗ reset-email + reset-api onto main (f00d): 1 check, failing: test')
+  const ran = seen.ran.find(a => a.includes('merge-check'))
+  expect(ran?.slice(-2)).toEqual(['reset-email', 'reset-api'])
+  expect(said).toContain('TypeError: token is undefined')
+  const posted = JSON.parse((JSON.parse(hub.asked.filter(a => a.method === 'POST').at(-1)?.body ?? '{}') as { text: string }).text.slice('[brain] '.length)) as { merged: { ok: boolean; failed: string[]; branches: string[] } }
+  expect(posted.merged).toMatchObject({ ok: false, failed: ['test'], branches: ['reset-email', 'reset-api'] })
+})
+
 test('a teammate who has just joined, with nothing on its card, is shown and handed as such — not as an empty card', async ($, on) => {
   const seen = host(on, argv => (argv[0] === 'curl' ? sse({ id: 6, room: 'main', from: 'bob', text: `[brain] ${JSON.stringify({})}`, ts: 1 }) : PASSING))
   relayHub(on)
@@ -1786,6 +1899,16 @@ test('after a reload the cards are read again, so the pane does not start empty,
   const next = submitted[1]?.context.join('\n') ?? ''
   expect(next).toContain('goal: Survey the 8 papers')
   expect(next).not.toContain('Shared brain (')
+})
+
+test('/hstack stats shows what the session record says, for this repository or all of them, over a window', async ($, on) => {
+  const seen = host(on, () => PASSING)
+  await begin($, seen)
+  seen.answers.stats = 'hstack stats · repo · 3 sessions · 12 prompts\n\nTasks          4   verified 3\n'
+  expect((await $.command.run({ ...COMMAND, args: 'stats' })).text).toContain('Tasks          4   verified 3')
+  await $.command.run({ ...COMMAND, args: 'stats all 7d tasks' })
+  const ran = seen.ran.filter(a => a.includes('stats')).at(-1) ?? []
+  expect(ran.slice(ran.indexOf('stats'))).toEqual(['stats', '--cwd', '/repo', '--all', '--tasks', '--since', '7d'])
 })
 
 test('/hstack team join with nothing saved and nothing given says how, and touches nothing', async ($, on) => {

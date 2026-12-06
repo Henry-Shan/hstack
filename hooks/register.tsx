@@ -1332,7 +1332,7 @@ export const register: Register = on => {
     await $.command.register({
       name: 'hstack',
       description: 'Switch hstack on in this session and show its pane; `off` switches it off, `pause` and `resume` its end-of-turn gate, `context` lets Claude edit its own context',
-      argumentHint: '[off|pause|resume|context|context off|context undo|team host|team join <url> <secret>|team leave]',
+      argumentHint: '[off|pause|resume|stats|stats all|context|context off|context undo|team host|team join <url> <secret>|team leave]',
     })
     const started = await next(e)
     // A session being resumed, or the plugin reloaded, was already asked in.
@@ -1360,6 +1360,18 @@ export const register: Register = on => {
     const wasOn = await read($, isOn)
     if (!wasOn) await switchOn($, true)
     // `/hstack team …`: the room shared with sessions on other machines.
+    // `/hstack stats`: what the session record says — tasks, how they ended, what they took.
+    const asked = e.args.trim().split(/\s+/)
+    if (asked[0]?.toLowerCase() === 'stats') {
+      const wide = asked.slice(1).map(w => w.toLowerCase())
+      const flags = [...(wide.includes('all') ? ['--all'] : []), ...(wide.includes('tasks') ? ['--tasks'] : []), ...wide.filter(w => /^\d+[hdw]$/.test(w)).flatMap(w => ['--since', w])]
+      try {
+        const { stdout, stderr } = await $.process.run(['node', engine($), 'stats', '--cwd', await $.session.cwd(), ...flags], { timeoutMs: 30_000 })
+        return { text: (stdout || stderr).trim() || 'hstack: no record yet.' }
+      } catch (err) {
+        return { text: `hstack: the record could not be read: ${err instanceof Error ? err.message : String(err)}` }
+      }
+    }
     const teamed = await teamCommand($, e.args)
     if (teamed !== null) {
       // The room's row is in the pane: shown, as any /hstack shows it.
