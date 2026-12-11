@@ -245,16 +245,6 @@ async function refreshMetrics($: Engine): Promise<void> {
   }
 }
 
-/** The metrics page, in the browser: drawn from the record, a file on this machine. */
-async function openMetrics($: Engine): Promise<string> {
-  try {
-    const { stdout } = await $.process.run(['node', engine($), 'stats', '--all', '--view'], { timeoutMs: 30_000 })
-    return `hstack metrics: ${stdout.trim()}`
-  } catch (err) {
-    return `hstack: the metrics page could not be made: ${err instanceof Error ? err.message : String(err)}`
-  }
-}
-
 /** The row's words: what matters first, so a narrow pane cuts the least of it. */
 function metricsLine(m: HstackMetrics | null): string {
   if (m === null) return 'reading the record…'
@@ -1413,7 +1403,7 @@ export const register: Register = on => {
     await $.command.register({
       name: 'hstack',
       description: 'Switch hstack on in this session and show its pane; `off` switches it off, `pause` and `resume` its end-of-turn gate, `context` lets Claude edit its own context',
-      argumentHint: '[off|pause|resume|stats|stats all|stats view|mark done|mark wrong|context|context off|context undo|team host|team join <url> <secret>|team leave]',
+      argumentHint: '[off|pause|resume|stats|stats all|mark done|mark wrong|context|context off|context undo|team host|team join <url> <secret>|team leave]',
     })
     const started = await next(e)
     // A session being resumed, or the plugin reloaded, was already asked in.
@@ -1448,8 +1438,6 @@ export const register: Register = on => {
     const asked = e.args.trim().split(/\s+/)
     if (asked[0]?.toLowerCase() === 'stats') {
       const wide = asked.slice(1).map(w => w.toLowerCase())
-      // `/hstack stats view`: the same record, drawn, in the browser.
-      if (wide.includes('view')) return { text: await openMetrics($) }
       const flags = [...(wide.includes('all') ? ['--all'] : []), ...(wide.includes('tasks') ? ['--tasks'] : []), ...wide.filter(w => /^\d+[hdw]$/.test(w)).flatMap(w => ['--since', w])]
       try {
         const { stdout, stderr } = await $.process.run(['node', engine($), 'stats', '--cwd', await $.session.cwd(), ...flags], { timeoutMs: 30_000 })
@@ -2798,7 +2786,7 @@ export const register: Register = on => {
           </Box>
         )}
         {voiced?.rows}
-        {/* The record's last seven days in a line; ↗ draws all of it in the browser. */}
+        {/* The record's last seven days in a line. */}
         <Box key="record" flexDirection="column" marginTop={1} paddingLeft={isTerminal ? 3 : 0}>
           <Box key="metrics" flexDirection="row">
             <Box width={11} flexShrink={0}>
@@ -2807,17 +2795,6 @@ export const register: Register = on => {
             <Box flexGrow={1} flexShrink={1}>
               <Text wrap="truncate-end">{metricsLine(last7)}</Text>
             </Box>
-            <Button
-              key="metrics-view"
-              plain
-              onPress={() =>
-                void (async () => {
-                  $.ui.toast(await openMetrics($))
-                })()
-              }
-            >
-              <Text dimColor>{' ↗ '}</Text>
-            </Button>
           </Box>
         </Box>
         {teamed?.rows}

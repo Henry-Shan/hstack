@@ -2045,14 +2045,9 @@ test('after a reload the cards are read again, so the pane does not start empty,
   expect(next).not.toContain('Shared brain (')
 })
 
-test('the pane shows the last seven days of the record in one line, and ↗ draws all of it in the browser', async ($, on) => {
+test('the pane shows the last seven days of the record in one line, and nothing on it to press', async ($, on) => {
   const seen = host(on, () => PASSING)
   seen.answers.stats = JSON.stringify({ tasks: 12, finished: 10, verified: 8, verifiedRate: 0.8, falseDone: 2, claims: 9, interventions: 0.4, tokens: 241000, sessions: 5 })
-  const toasts: string[] = []
-  on('ui.toast', (_, e) => {
-    toasts.push(e.text)
-    return { value: undefined }
-  })
   await begin($, seen)
   // Read again after each turn: the Stop hook has written it to the record by then.
   await $.turn.complete({ turnId: 't1', answer: 'Done.', durationMs: 900, isAborted: false, reason: 'completed' } as never)
@@ -2061,12 +2056,7 @@ test('the pane shows the last seven days of the record in one line, and ↗ draw
   expect(brief.slice(brief.indexOf('stats'))).toEqual(['stats', '--all', '--since', '7d', '--brief'])
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ key: 'metrics' }))?.text ?? '').toContain('80% verified · 2/9 false done · 12 tasks · 241k tok')
-  seen.answers.stats = '/home/.claude/hstack/stats.html\n'
-  await ui.press({ key: 'metrics-view' })
-  await seen.settle()
-  const view = seen.ran.filter(a => a.includes('--view')).at(-1) ?? []
-  expect(view.slice(view.indexOf('stats'))).toEqual(['stats', '--all', '--view'])
-  expect(toasts.at(-1)).toBe('hstack metrics: /home/.claude/hstack/stats.html')
+  expect(await ui.find({ key: 'metrics-view' })).toBeUndefined()
   await ui.unmount()
 })
 
