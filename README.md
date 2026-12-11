@@ -148,7 +148,7 @@ or from a shell:
 claude plugin install hstack --marketplace Henry-Shan/hstack
 ```
 
-Needs Node 18 or newer on PATH, and git. Nothing to configure. **Installed, it does nothing until you type `/hstack` in a session**: no pane, no gate, not a word added to what Claude is told. That switches it on for that session only. While the repository is private, installing needs read access to it and a git credential for github.com already on the machine.
+Needs Node 18 or newer on PATH, and git. Nothing to configure. **Installed, it does nothing until you type `/hstack` in a session**, or press the dim `hstack` above the prompt: no pane, no gate, not a word added to what Claude is told. That switches it on for that session only. The word above the prompt can be pressed while Claude is answering, when a typed command would wait: the pane opens at once, and hstack is on when that turn ends. It is gone while the pane is on screen. While the repository is private, installing needs read access to it and a git credential for github.com already on the machine.
 
 To watch it work before installing anything, clone the repository and run `bash demo.sh`.
 
@@ -175,6 +175,7 @@ To watch it work before installing anything, clone the repository and run `bash 
 | | |
 |---|---|
 | `/hstack` | switch hstack on in this session and open the pane |
+| `hstack` above the prompt, pressed | the same, at any moment — while Claude is answering too |
 | `/hstack off` | switch it off again: the session is as if hstack were not installed |
 | `/hstack pause` · `/hstack resume` | switch the end-of-turn gate off or on for this checkout |
 | `/hstack context off` · `/hstack context` | stop Claude editing the conversation it reads in this session, or let it again (it is on with `/hstack`) |

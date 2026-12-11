@@ -353,6 +353,8 @@ declare module 'claude-code' {
       isContextOff: boolean
       /** hstack is switched on in this session: the person ran `/hstack` here. */
       isOn: boolean
+      /** Asked for while a turn ran, by the word above the prompt: switched on when that turn ends. */
+      isWaiting: boolean
       /** Live context: the conversation as a file its reader may edit. */
       context: Shaped<HstackContext>
       /** The voice reading replies aloud, as last seen. */

@@ -1287,6 +1287,77 @@ test('a new session gets the command and nothing else, until /hstack is typed in
   expect(await compose()).toEqual(['intro'])
 })
 
+const BAND = {
+  plugin: 'hstack',
+  component: 'AbovePrompt',
+  requestId: 'band',
+  props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 10, bodyColumns: 100, scroll: { offset: 0, bodyRows: 10 }, view: {} },
+} as const
+
+test('one word above the prompt opens hstack at any moment: the pane at once, the rest when the turn in the way has ended — and the word is gone while the pane is on screen', async ($, on) => {
+  const seen = host(on, () => FAILING)
+  const isOnDisk = () => seen.ran.some(argv => argv.slice(2).join(' ') === 'on --session s1')
+  const word = async (ui: Drawing) => (await ui.find({ key: 'summon' }))?.text
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await seen.settle()
+
+  // Claude is answering: `/hstack` typed now would wait for the answer to end.
+  await $.turn.start({ text: 'do it', turnId: 't1' })
+  const busy = await $.ui.mount({ ...BAND, props: { ...BAND.props, isWorking: true }, surface: 'terminal' })
+  expect(await word(busy)).toBe('hstack')
+  await busy.press({ key: 'summon' })
+  await seen.settle()
+  // The pane is up, and the word with nothing left to ask for is gone.
+  expect(seen.opened).toEqual(['hstack'])
+  expect(await word(busy)).toBeUndefined()
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await texts(pane)).toContain('on when this turn ends')
+  await pane.unmount()
+  // The turn it never saw start is not its to judge: not on yet, no gate at its end.
+  expect(isOnDisk()).toBe(false)
+  await $.tool.call(EDIT)
+  await $.classic.Stop(STOP)
+  await seen.settle()
+  expect(seen.spawned.length).toBe(0)
+  // The turn ends: on, as `/hstack` typed here would have it.
+  await $.turn.complete({ turnId: 't1', answer: 'done', durationMs: 1200, isAborted: false, reason: 'answer' })
+  await seen.settle()
+  expect(isOnDisk()).toBe(true)
+  expect(seen.opened).toEqual(['hstack'])
+  await $.classic.Stop(STOP)
+  await seen.settle()
+  expect(seen.spawned[0]?.argv.slice(2)).toEqual(['gate', '--prerun', '--session', 's1', '--ndjson'])
+  await busy.unmount()
+
+  // The pane out of sight — behind another, here: the word is back, and brings the pane back.
+  seen.seat.stuck = true
+  const idle = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await word(idle)).toBe('hstack')
+  const before = seen.opened.length
+  await idle.press({ key: 'summon' })
+  await seen.settle()
+  // Taken down and seated again, as `/hstack` does with a pane stuck out of sight.
+  expect([seen.closed.length, seen.opened.length - before]).toEqual([1, 2])
+  expect(await word(idle)).toBeUndefined()
+  await idle.unmount()
+
+  // Off, and nothing in the way: one press is the whole of `/hstack`.
+  await $.command.run({ ...COMMAND, args: 'off' })
+  seen.ran.length = 0
+  const fresh = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await word(fresh)).toBe('hstack')
+  await fresh.press({ key: 'summon' })
+  await seen.settle()
+  expect(isOnDisk()).toBe(true)
+  expect(await word(fresh)).toBeUndefined()
+  await fresh.unmount()
+  // A survey has the band: hstack's word stays out of it.
+  await $.command.run({ ...COMMAND, args: 'off' })
+  const survey = await $.ui.mount({ ...BAND, props: { ...BAND.props, hasSurvey: true }, surface: 'terminal' })
+  expect(await word(survey)).toBeUndefined()
+  await survey.unmount()
+})
+
 test('/hstack says whether the pane is drawn: the engine\'s reason when it is not, and a pane stuck out of sight is taken down and seated again', async ($, on) => {
   const seen = host(on, () => PASSING)
   await begin($, seen)

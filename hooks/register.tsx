@@ -76,6 +76,8 @@ const isPaused = atom({ plugin: 'hstack', key: 'isPaused' } as const, false)
 const isDismissed = atom({ plugin: 'hstack', key: 'isDismissed' } as const, false)
 // Off until the person asks for it in this session: see `/hstack` below.
 const isOn = atom({ plugin: 'hstack', key: 'isOn' } as const, false)
+// Asked for while a turn ran, by the word above the prompt: on when that turn ends.
+const isWaiting = atom({ plugin: 'hstack', key: 'isWaiting' } as const, false)
 // Live context comes on with hstack. Not in a session where the person
 // switched it off: there it stays off until they ask for it by name.
 const isContextOff = atom({ plugin: 'hstack', key: 'isContextOff' } as const, false)
@@ -1252,6 +1254,52 @@ async function ownPane($: Engine): Promise<{ isPlaced: boolean; isShown: boolean
   }
 }
 
+/**
+ * Live context comes with hstack: it used to wait for `/hstack context`, and
+ * the person it was built for said it should not have to be asked for.
+ * Switched off in this session, it waits to be asked back. Answers the
+ * sentence that says so, or nothing where it was on already.
+ */
+async function withLive($: Engine): Promise<string> {
+  if ((await read($, context)).isOn || (await read($, isContextOff))) return ''
+  // The window is read first: just switched on, hstack has no reading
+  // yet, and the mirror's first status would say there is no budget.
+  await meter($, true)
+  const { policy, size } = await sizing($)
+  if ((await switchLive($, true, engine($), policy, size)) === null) return ''
+  return ' Live context is on: Claude may edit the conversation it reads, and so may you, in the Context card (/hstack context off stops that).'
+}
+
+/**
+ * The word above the prompt, pressed: what `/hstack` typed would do, at a
+ * moment when nothing typed is read — a command typed while Claude answers
+ * waits for the answer to end.
+ *
+ * The pane comes at once. Switching on does not, with a turn in the way: the
+ * gate would judge a turn whose start it never saw, and the conversation
+ * would change hands under a request. It is on when the turn ends, which is
+ * what `/hstack` has always meant by "from the next prompt".
+ */
+async function pressed($: Engine, isWorking: boolean): Promise<void> {
+  const wasOn = await read($, isOn)
+  await update($, isDismissed, () => false)
+  if (!wasOn && isWorking) {
+    await update($, isWaiting, () => true)
+    void sync($)
+  } else if (!wasOn) {
+    await switchOn($, true)
+    await withLive($)
+  }
+  const pane = await openPane($)
+  if (!wasOn && !isWorking) {
+    void sync($)
+    void meter($, true)
+  }
+  // The word goes once the pane is drawn, and the pane was not when the values above changed.
+  $.ui.invalidate('ui.render')
+  if (!pane.isDrawn) $.ui.toast(pane.text)
+}
+
 /** Is live context on, in a session hstack is on in? */
 async function isLive($: Engine): Promise<boolean> {
   return (await read($, isOn)) && (await read($, context)).isOn
@@ -1382,6 +1430,7 @@ export const register: Register = on => {
     const arg = e.args.trim().toLowerCase()
     if (arg === 'off') {
       if ((await read($, context)).isOn) await switchLive($, false, engine($), {}, {})
+      await update($, isWaiting, () => false)
       await switchOn($, false)
       $.ui.status(undefined)
       try {
@@ -1393,6 +1442,7 @@ export const register: Register = on => {
     }
     const wasOn = await read($, isOn)
     if (!wasOn) await switchOn($, true)
+    await update($, isWaiting, () => false)
     // `/hstack team …`: the room shared with sessions on other machines.
     // `/hstack stats`: what the session record says — tasks, how they ended, what they took.
     const asked = e.args.trim().split(/\s+/)
@@ -1443,18 +1493,9 @@ export const register: Register = on => {
     }
     // Asking for it by name is the person saying they want the pane back.
     await update($, isDismissed, () => false)
-    // Live context comes with hstack: it used to wait for `/hstack context`,
-    // and the person it was built for said it should not have to be asked
-    // for. Switched off in this session, it waits to be asked back.
-    let live = ''
-    if (!(await read($, context)).isOn && !(await read($, isContextOff))) {
-      // The window is read first: just switched on, hstack has no reading
-      // yet, and the mirror's first status would say there is no budget.
-      await meter($, true)
-      const { policy, size } = await sizing($)
-      if ((await switchLive($, true, engine($), policy, size)) !== null) live = ' Live context is on: Claude may edit the conversation it reads, and so may you, in the Context card (/hstack context off stops that).'
-    }
+    const live = await withLive($)
     const pane = await openPane($)
+    $.ui.invalidate('ui.render')
     if (!wasOn) {
       void sync($)
       void meter($, true)
@@ -1545,6 +1586,18 @@ export const register: Register = on => {
         /* the edit waits for the next turn's end */
       }
     } else if (await read($, isOn)) void meter($, true)
+    // Asked for while this turn ran, by the word above the prompt: on now
+    // that it is over, as `/hstack` typed here would have it. The pane is
+    // the person's — up since the press, or closed by them since.
+    if (e.agentId === undefined && (await read($, isWaiting))) {
+      await update($, isWaiting, () => false)
+      if (!(await read($, isOn))) {
+        await switchOn($, true)
+        await withLive($)
+        void sync($)
+        void meter($, true)
+      }
+    }
     return completed
   })
 
@@ -1766,6 +1819,25 @@ export const register: Register = on => {
     return next(e)
   })
 
+  // A place to press. `/hstack` is typed, and what is typed while Claude
+  // answers waits for the answer to end; a word above the prompt is there at
+  // any moment. One dim word, and none at all while the pane is on screen.
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    if (e.props.hasSurvey) return next(e)
+    const isAsked = ((await read($, isOn)) || (await read($, isWaiting))) && !(await read($, isDismissed))
+    if (isAsked) {
+      const mine = await ownPane($)
+      if (mine !== undefined && mine.isPlaced && mine.isShown) return next(e)
+    }
+    const { Box, Button } = $.ui.resolve(e)
+    const isWorking = e.props.isWorking
+    return (
+      <Box>
+        <Button key="summon" label="hstack" plain dimColor onPress={() => pressed($, isWorking)} />
+      </Box>
+    )
+  }).catch(($, e, next) => next(e))
+
   on('classic.Stop', async ($, e, next) => {
     if ((await read($, isOn)) && !(await read($, isPaused))) {
       await new Promise<void>(resolve => {
@@ -1969,7 +2041,9 @@ export const register: Register = on => {
 
     // ── the one-word answer, top right
     const isFailing = r.error !== undefined || (runIsCurrent && failed.length > 0) || badTests > 0
-    const overall = paused
+    const overall = (await read($, isWaiting)) && !(await read($, isOn))
+      ? 'on when this turn ends'
+      : paused
       ? 'gate paused'
       : isFailing
         ? 'failing'
