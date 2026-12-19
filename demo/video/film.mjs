@@ -19,7 +19,8 @@ import { chromium } from '@playwright/test';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const [work, out] = process.argv.slice(2).map((p) => resolve(p));
 if (!work || !out) { console.error('usage: node film.mjs <work dir> <out dir>'); process.exit(2); }
-const FPS = 30;
+// Sixty frames a second, so that what moves moves evenly.
+const FPS = 60;
 
 const kept = (name) => readFileSync(join(work, 'capture', name), 'utf8');
 /** The first line of a captured text that matches, trimmed; the build stops without one. */
@@ -62,7 +63,7 @@ mkdirSync(frames, { recursive: true });
 mkdirSync(out, { recursive: true });
 
 const browser = await chromium.launch();
-const page = await browser.newPage({ viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1.5 });
+const page = await browser.newPage({ viewport: { width: 1280, height: 720 }, deviceScaleFactor: 2 });
 page.on('pageerror', (e) => { console.error(String(e)); process.exit(1); });
 await page.goto(pathToFileURL(join(HERE, 'film.html')).href);
 await page.evaluate(() => document.fonts.ready);
@@ -83,7 +84,7 @@ const total = Math.ceil(length * FPS);
 for (let i = 0; i < total; i += 1) {
   await page.evaluate((s) => window.show(s), i / FPS);
   await page.screenshot({ path: join(frames, `${String(i).padStart(5, '0')}.png`) });
-  if (i % 150 === 0) console.error(`· frame ${i} of ${total}`);
+  if (i % 300 === 0) console.error(`· frame ${i} of ${total}`);
 }
 // The picture for where a video cannot play: the moment the store is caught out.
 const poster = await page.evaluate(() => window.posterAt());
@@ -93,6 +94,7 @@ await browser.close();
 
 const ffmpeg = (...args) => execFileSync('ffmpeg', ['-y', '-loglevel', 'error', ...args], { stdio: 'inherit' });
 const input = ['-framerate', String(FPS), '-i', join(frames, '%05d.png')];
-ffmpeg(...input, '-c:v', 'libx264', '-preset', 'slow', '-crf', '20', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', join(out, 'demo.mp4'));
-ffmpeg(...input, '-vf', 'fps=10,scale=960:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=96:stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle', join(out, 'demo.gif'));
+// Filmed at 2560×1440 and brought down to 1080p: sharper letters than filming at 1080p.
+ffmpeg(...input, '-vf', 'scale=1920:1080:flags=lanczos', '-c:v', 'libx264', '-preset', 'slow', '-crf', '14', '-tune', 'animation', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', join(out, 'demo.mp4'));
+ffmpeg(...input, '-vf', 'fps=15,scale=1280:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=256:stats_mode=full[p];[b][p]paletteuse=dither=sierra2_4a:diff_mode=rectangle', join(out, 'demo.gif'));
 console.error(`· ${length.toFixed(1)}s, ${total} frames: ${join(out, 'demo.mp4')}, demo.gif, demo.png`);
