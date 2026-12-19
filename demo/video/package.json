@@ -1,0 +1,12 @@
+{
+  "name": "hstack-demo-video",
+  "private": true,
+  "type": "module",
+  "description": "What the demo video is made with. Nothing here is part of the plugin.",
+  "dependencies": {
+    "@fontsource/inter": "^5.2.8",
+    "@playwright/test": "1.63.0",
+    "ink": "6.5.1",
+    "react": "19.2.0"
+  }
+}

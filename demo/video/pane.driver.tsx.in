@@ -1,0 +1,138 @@
+// Step 2 of the demo video: the pane, drawn by hstack's own pane code.
+//
+// This file is a template and is not run from here: build-pane.sh copies the plugin's hooks into the
+// work folder and puts this beside them as a test, because `claude plugin
+// test` is the one place a mod's pane can be mounted without a live session.
+// It plays the captured turn to the pane — the same events, in the same order,
+// that Claude Code would send — and prints the pane's element tree after each
+// one, as a line starting FRAME. render-pane.mjs lays those out as text.
+//
+// HOST is the stand-in for the engine from hooks/register.test.tsx, pasted in
+// by build.sh with one change: a spawned command hands over its output a line
+// at a time, so that the pane can be looked at while a run is under way.
+
+import type { On } from 'claude-code'
+import { mock, test } from 'claude-code/testing'
+
+import { CAPTURE } from './demo-capture'
+
+type Spawned = { argv: readonly string[]; cwd?: string }
+/** A spawned command waits here after each line it hands over, until the driver has looked. */
+const pace: { wait?: (n: number) => Promise<void>; over?: () => void } = {}
+/** Lets what is already under way run on, without moving the clock. */
+const turns = async () => { for (let i = 0; i < 50; i += 1) await Promise.resolve() }
+
+/*HOST*/
+
+
+const SHOP = CAPTURE.shop
+const SESSION = { session_id: 'demo', cwd: SHOP } as const
+
+test('the demo', async ($, on) => {
+  let stream = ''
+  let follow = ''
+  const seen = host(on, argv => (argv.includes('--follow') ? follow : stream), JSON.parse(CAPTURE['project.0.json']))
+  seen.answers.stats = CAPTURE['stats.0.txt'] ?? ''
+  seen.context.tokens = 21_000
+  seen.context.percent = 11
+
+  await $.session.start({ cwd: SHOP, surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'hstack', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 }, args: '' })
+  await seen.settle()
+
+  const ui = await $.ui.mount({
+    plugin: 'hstack', component: 'Pane', requestId: 'hstack', surface: 'terminal',
+    props: { title: 'hstack', isFocused: false, bodyColumns: CAPTURE.columns, placement: 'dock', scroll: { offset: 0, bodyRows: 44 }, view: {} },
+  })
+  const frame = async (label: string) => console.log(`FRAME\t${label}\t${JSON.stringify(await ui.drawn())}`)
+  const uses = (tokens: number) => { seen.context.tokens = tokens; seen.context.percent = Math.round((tokens / seen.context.window) * 100) }
+  /** A run handed over a line at a time, with the pane looked at after each. */
+  const paced = async (label: string, start: () => Promise<unknown>) => {
+    let held: { n: number; release: () => void } | undefined
+    let isOver = false
+    pace.wait = n => new Promise<void>(release => { held = { n, release } })
+    pace.over = () => { isOver = true }
+    const going = start()
+    // The clock is not moved while a line is held: it waits for what is running.
+    for (let quiet = 0; !isOver && quiet < 40; ) {
+      await turns()
+      if (held !== undefined) {
+        const { n, release } = held
+        held = undefined
+        quiet = 0
+        await frame(`${label}.${n}`)
+        release()
+        continue
+      }
+      quiet += 1
+    }
+    pace.wait = undefined
+    pace.over = undefined
+    held?.release()
+    await going
+    await seen.settle()
+    await frame(`${label}.end`)
+  }
+
+  await frame('idle')
+
+  // ── the task; the agent edits, says it is done, and the turn ends
+  uses(24_000)
+  await $.turn.start({ text: CAPTURE.prompt, turnId: 't1' })
+  for (const file of ['src/name.mjs', 'src/server.mjs', 'e2e/save.spec.ts']) await $.tool.call({ tool: 'Edit', file_path: `${SHOP}/${file}`, old_string: 'a', new_string: 'b' })
+  await seen.settle()
+  await frame('edited')
+
+  stream = CAPTURE['gate.1.ndjson']
+  seen.answers.project = CAPTURE['project.1.json']
+  await paced('gate1', () => $.classic.Stop({ ...SESSION, stop_hook_active: false }))
+
+  // ── sent back: the fix, and the checks run by the agent itself
+  await $.tool.call({ tool: 'Edit', file_path: `${SHOP}/src/name.mjs`, old_string: 'a', new_string: 'b' })
+  await seen.settle()
+  await frame('fix1')
+
+  let finish = () => {}
+  seen.hold.until = new Promise<void>(resolve => { finish = resolve })
+  const running = $.tool.call({ tool: 'Bash', command: 'hstack check' })
+  await seen.settle()
+  await frame('check2.running')
+  seen.answers.project = CAPTURE['project.2.json']
+  finish()
+  await running
+  seen.hold.until = undefined
+  await seen.settle()
+  await frame('check2.end')
+
+  // ── the journey, in a browser: it fails on what was stored
+  follow = CAPTURE['follow.3.ndjson']
+  seen.answers.journeys = CAPTURE['journeys.3.json']
+  await $.tool.call({ tool: 'Bash', command: 'hstack prove e2e/save.spec.ts' })
+  await seen.settle()
+  await frame('prove3.end')
+
+  // ── the second fix; the journey again; the checks; the turn ends
+  await $.tool.call({ tool: 'Edit', file_path: `${SHOP}/src/server.mjs`, old_string: 'a', new_string: 'b' })
+  await seen.settle()
+  await frame('fix2')
+
+  follow = CAPTURE['follow.4.ndjson']
+  seen.answers.journeys = CAPTURE['journeys.4.json']
+  await $.tool.call({ tool: 'Bash', command: 'hstack prove e2e/save.spec.ts' })
+  await seen.settle()
+  await frame('prove4.end')
+
+  stream = CAPTURE['gate.4.ndjson']
+  seen.answers.project = CAPTURE['project.4.json']
+  seen.answers.stats = CAPTURE['stats.4.txt'] ?? ''
+  await $.classic.Stop({ ...SESSION, stop_hook_active: true })
+  await seen.settle()
+  await frame('gate4.end')
+
+  // ── the turn is over: the bar at the top is read again
+  uses(44_000)
+  await $.turn.complete({ turnId: 't1', answer: CAPTURE.verified, durationMs: 16_000, isAborted: false, reason: 'answer' })
+  await seen.settle()
+  await frame('done')
+  await ui.unmount()
+})

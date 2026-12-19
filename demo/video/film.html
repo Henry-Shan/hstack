@@ -1,0 +1,282 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>hstack — the demo, frame by frame</title>
+<!--
+  Step 4 of the demo video: the film. film.mjs opens this page, hands it what
+  was captured (window.FILM) and asks for one moment after another with
+  show(seconds); nothing here moves by itself, so a frame is the same picture
+  every time it is asked for.
+
+  On the left, the session: what the agent was made to do (scripted), and what
+  hstack answered (its own words, from capture.sh). On the right, the pane, as
+  hstack's pane code drew it for those events (build-pane.sh).
+-->
+<style>
+  @font-face { font-family: Inter; font-weight: 400; src: url(node_modules/@fontsource/inter/files/inter-latin-400-normal.woff2); }
+  @font-face { font-family: Inter; font-weight: 600; src: url(node_modules/@fontsource/inter/files/inter-latin-600-normal.woff2); }
+  @font-face { font-family: Inter; font-weight: 800; src: url(node_modules/@fontsource/inter/files/inter-latin-800-normal.woff2); }
+  :root { --bg: #0d1117; --panel: #161b22; --line: #30363d; --text: #e6edf3; --dim: #7d8590; --green: #3fb950; --red: #f85149; --amber: #d29922; --blue: #58a6ff; --accent: #d97757; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; width: 1280px; height: 720px; overflow: hidden; background: var(--bg); color: var(--text); font-family: Inter, sans-serif; }
+  .mono, pre { font-family: 'DejaVu Sans Mono', monospace; }
+
+  #head { position: absolute; left: 40px; right: 40px; top: 20px; height: 76px; }
+  #step { display: inline-block; font: 600 13px Inter; letter-spacing: .08em; text-transform: uppercase; color: var(--accent); }
+  #title { font: 800 31px/38px Inter; letter-spacing: -.01em; margin-top: 2px; }
+  #sub { position: absolute; right: 0; bottom: 8px; max-width: 600px; text-align: right; font: 400 16px/21px Inter; color: #9da7b3; }
+
+  .window { position: absolute; top: 108px; bottom: 26px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  .window > .bar { height: 30px; padding: 0 14px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--line); font: 600 12px Inter; color: var(--dim); }
+  .window > .bar i { font-style: normal; font-weight: 400; }
+  #session { left: 40px; width: 612px; }
+  #pane { left: 668px; width: 572px; }
+
+  #story { position: absolute; left: 0; right: 0; top: 31px; bottom: 0; overflow: hidden; }
+  #story.full { -webkit-mask-image: linear-gradient(transparent, black 34px); mask-image: linear-gradient(transparent, black 34px); }
+  #lines { position: absolute; left: 0; right: 0; top: 0; padding: 4px 18px 14px; font-size: 13.5px; line-height: 20px; }
+  #lines > div { white-space: pre-wrap; margin-top: 9px; }
+  #lines .who { display: inline-block; width: 62px; color: var(--dim); }
+  #lines .you { color: var(--text); font-weight: 700; }
+  #lines .tool { color: var(--blue); }
+  #lines .out { display: block; margin-top: 2px; padding-left: 26px; color: #9da7b3; }
+  #lines .hstack { margin-top: 9px; padding: 9px 12px; border-left: 3px solid var(--red); background: #f8514914; border-radius: 0 6px 6px 0; }
+  #lines .hstack.ok { border-color: var(--green); background: #3fb95014; }
+  #lines .add { color: var(--green); } #lines .del { color: var(--red); } #lines .dim { color: var(--dim); } #lines .ok { color: var(--green); } #lines .bad { color: var(--red); }
+
+  #frame { position: absolute; left: 22px; top: 37px; margin: 0; font-size: 13.6px; line-height: 16px; white-space: pre; color: var(--text); }
+  /* A character the font lacks comes from another, of another width: each such one is given a cell. */
+  #frame u { display: inline-block; width: 1ch; text-decoration: none; text-align: center; white-space: nowrap; }
+  #frame .d { color: var(--dim); } #frame .b { font-weight: 700; }
+
+  #shot { position: absolute; left: 18px; top: 44px; width: 440px; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: white; box-shadow: 0 12px 30px #000a; }
+  #shot img { display: block; width: 100%; }
+  #shot span { display: block; padding: 5px 10px; font: 600 11px Inter; color: #57606a; background: #f6f8fa; border-bottom: 1px solid #d0d7de; }
+
+  #card { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; background: var(--bg); }
+  #card h1 { font: 800 62px/70px Inter; letter-spacing: -.02em; margin: 0; }
+  #card h1 em { font-style: normal; color: var(--accent); }
+  #card p { font: 400 22px/32px Inter; color: #9da7b3; margin: 22px 0 0; }
+  #card pre { margin: 34px 0 0; padding: 16px 26px; font-size: 19px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; color: var(--text); }
+  #card ul { list-style: none; padding: 0; margin: 26px 0 0; display: flex; gap: 12px; flex-wrap: wrap; justify-content: center; max-width: 900px; }
+  #card li { font: 600 14px Inter; color: #c9d1d9; padding: 7px 13px; border: 1px solid var(--line); border-radius: 999px; }
+  #note { position: absolute; left: 40px; right: 40px; bottom: 5px; text-align: center; font: 400 11px Inter; color: #586069; }
+</style>
+
+<div id="head"><div id="step"></div><div id="title"></div><div id="sub"></div></div>
+<div id="session" class="window"><div class="bar"><span>the session</span><i>the agent's side is scripted</i></div><div id="story"><div id="lines" class="mono"></div></div><div id="shot"><span></span><img></div></div>
+<div id="pane" class="window"><div class="bar"><span>the hstack pane</span><i>its real output</i></div><pre id="frame"></pre></div>
+<div id="note">The agent's edits and replies are scripted so the film is the same every time. Everything hstack says and draws is its real output on those edits, slowed down to be read.</div>
+<div id="card"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+/** A pane's text: as esc, with every character outside ASCII held to one cell. */
+const cells = (s) => esc(s).replace(/[^\x00-\x7f]/gu, (c) => `<u>${c}</u>`);
+const ease = (x) => (x <= 0 ? 0 : x >= 1 ? 1 : 1 - Math.pow(1 - x, 3));
+
+/** Ink's text, as HTML: bold, dim and colour are all it uses. */
+function ansi(text) {
+  let bold = false, dim = false, colour = '';
+  let out = '';
+  for (const part of text.split(/(\x1b\[[0-9;]*m)/)) {
+    if (!part) continue;
+    const code = /^\x1b\[([0-9;]*)m$/.exec(part);
+    if (!code) {
+      const cls = [bold ? 'b' : '', dim && !colour ? 'd' : ''].filter(Boolean).join(' ');
+      const style = colour ? ` style="color:${colour}${dim ? ';opacity:.75' : ''}"` : '';
+      out += cls || style ? `<span${cls ? ` class="${cls}"` : ''}${style}>${cells(part)}</span>` : cells(part);
+      continue;
+    }
+    const n = code[1].split(';').map(Number);
+    for (let i = 0; i < n.length; i += 1) {
+      if (n[i] === 0) { bold = false; dim = false; colour = ''; }
+      else if (n[i] === 1) bold = true;
+      else if (n[i] === 2) dim = true;
+      else if (n[i] === 22) { bold = false; dim = false; }
+      else if (n[i] === 39) colour = '';
+      else if (n[i] === 38 && n[i + 1] === 2) { colour = `rgb(${n[i + 2]},${n[i + 3]},${n[i + 4]})`; i += 4; }
+    }
+  }
+  return out;
+}
+const plain = (s) => s.replace(/\x1b\[[0-9;]*m/g, '');
+
+// ───────────────────────────────────────────────────────────── the timeline
+//
+// Built once from what was captured. Every entry has the second it happens at.
+
+function timeline(F) {
+  const captions = [], lines = [], panes = [], shots = [], cards = [];
+  let t = 0;
+  const wait = (s) => { t += s; };
+  const caption = (step, title, sub) => captions.push({ t, step, title, sub });
+  const line = (html, cls = '', typed = 0) => lines.push({ t, html, cls, typed });
+  const pane = (name, reveal) => { if (!F.pane[name]) throw new Error(`no pane frame called ${name}`); panes.push({ t, name, reveal }); };
+  const who = (name, cls = '') => `<span class="who ${cls}">${name}</span>`;
+  const tool = (name, what) => `${who('claude')}<span class="tool">${name}</span> ${esc(what)}`;
+
+  // 0 ── the claim
+  cards.push({ t, until: 2.6, html: `<h1>Claude says <em>“done.”</em></h1><p>hstack makes it prove it.</p>` });
+  wait(2.6);
+
+  // 1 ── the task
+  caption('1 · the task', 'You give Claude a task', 'hstack sits beside the conversation. Three stages, grey until they happen.');
+  pane('idle');
+  wait(0.4);
+  line(`${who('you', 'you')}<span class="you">${esc(F.turn.prompt)}</span>`, '', 0.9);
+  wait(2.0);
+
+  // 2 ── the claim of finished
+  caption('2 · the claim', 'Claude says it’s done', `It changed ${F.changed.length} files. It ran nothing.`);
+  for (const row of F.changed) { line(tool(row.isNew ? 'Write' : 'Edit', row.path)); wait(0.3); }
+  pane('edited');
+  wait(0.3);
+  line(`${who('claude')}${esc(F.turn.done)}`);
+  wait(1.9);
+
+  // 3 ── the checks, run by hstack as the turn ends
+  caption('3 · checks', 'hstack runs your repo’s own checks', 'lint, types, tests: found in package.json, run on what the turn changed.');
+  const gate = Object.keys(F.pane).filter((k) => /^gate1\.\d+$/.test(k)).sort((a, b) => Number(a.split('.')[1]) - Number(b.split('.')[1]));
+  for (const name of gate) { pane(name); wait(0.32); }
+  pane('gate1.end');
+  wait(0.5);
+  line(`<span class="bad">hstack → claude</span>  ${esc(F.block.head)}\n<span class="dim">${esc(F.block.failing)}</span>\n<span class="add">${esc(F.block.actual)}</span>\n<span class="del">${esc(F.block.expected)}</span>\n<span class="dim">${esc(F.block.attempt)}</span>`, 'hstack');
+  wait(3.8);
+
+  // 4 ── sent back
+  caption('4 · sent back', 'Claude is sent back to fix it', 'The turn does not end on a failure it introduced.');
+  line(`${tool('Edit', 'src/name.mjs')}<span class="out del">${esc(F.fix1.del)}</span><span class="out add">${esc(F.fix1.add)}</span>`);
+  pane('fix1');
+  wait(1.5);
+  line(tool('Bash', 'hstack check'));
+  pane('check2.running');
+  wait(1.0);
+  pane('check2.end');
+  line(`<span class="out ok">${esc(F.check2)}</span>`, 'out');
+  wait(1.8);
+
+  // 5 ── the browser
+  caption('5 · verify', 'Then it proves it in a real browser', 'One journey, three observers: the screen, the API, and what was stored.');
+  line(tool('Bash', 'hstack prove e2e/save.spec.ts'));
+  wait(0.6);
+  pane('prove3.end', { each: 0.3 });
+  const steps = revealed(F.pane['prove3.end']).count;
+  wait(steps * 0.3 + 0.3);
+  shots.push({ t, until: t + 5.6, label: 'what the browser saw: the item is on the screen' });
+  line(`<span class="out bad">${esc(F.prove3)}</span>`, 'out');
+  wait(1.3);
+  caption('5 · verify', 'The screen showed it. The API said 201.', 'Nothing was stored. Only the third observer could see that.');
+  const poster = t + 2;
+  wait(4.3);
+
+  // 6 ── fixed, and verified
+  caption('6 · verified', 'Fixed, and this time verified', 'Screen ✓  API ✓  stored ✓  checks ✓. Now it is done.');
+  line(`${tool('Edit', 'src/server.mjs')}<span class="out add">${esc(F.fix2.add)}</span>`);
+  pane('fix2');
+  wait(1.4);
+  line(tool('Bash', 'hstack prove e2e/save.spec.ts'));
+  wait(0.5);
+  pane('prove4.end', { each: 0.14 });
+  wait(revealed(F.pane['prove4.end']).count * 0.14 + 0.2);
+  line(`<span class="out ok">${esc(F.prove4)}</span>`, 'out');
+  wait(0.9);
+  line(tool('Bash', 'hstack check'));
+  wait(0.5);
+  pane('gate4.end');
+  line(`<span class="out ok">${esc(F.check4)}</span>`, 'out');
+  wait(1.3);
+  line(`${who('claude')}${esc(F.turn.verified)}`);
+  pane('done');
+  wait(3.4);
+
+  // 7 ── how to get it
+  cards.push({ t, until: t + 4.6, html: `<h1>hstack</h1><p>Makes Claude Code verify its own work, and shows you while it does.</p><pre class="mono">claude plugin install hstack --marketplace Henry-Shan/hstack</pre><p style="margin-top:18px;font-size:18px">then type <span class="mono" style="color:#e6edf3">/hstack</span> in any session · github.com/Henry-Shan/hstack</p><ul><li>finds your checks by itself</li><li>blames only new failures</li><li>shows what is in Claude’s context</li><li>keeps score with hstack stats</li></ul>` });
+  wait(4.6);
+  return { captions, lines, panes, shots, cards, poster, length: t };
+}
+
+/** The lines of a pane frame that are a journey's steps and what follows them in the card: shown one at a time. */
+function revealed(frame) {
+  const rows = plain(frame).split('\n');
+  const first = rows.findIndex((r) => /^│ [ ✗]+ 1  /.test(r));
+  const last = rows.findIndex((r, i) => i > first && r.startsWith('╰'));
+  return first < 0 || last < 0 ? { first: 0, last: 0, count: 0 } : { first, last, count: last - first };
+}
+
+// ───────────────────────────────────────────────────────────── one moment
+
+let film;
+window.posterAt = () => film.poster;
+window.setup = async (F) => {
+  film = timeline(F);
+  film.F = F;
+  // The browser's picture, loaded and sized before any frame is asked for.
+  const img = $('shot').querySelector('img');
+  img.src = F.shots.failed;
+  await img.decode();
+  img.style.height = `${(img.naturalHeight / img.naturalWidth) * 438}px`;
+  return film.length;
+};
+
+window.show = (t) => {
+  const F = film.F;
+  const at = (list) => { let hit; for (const e of list) if (e.t <= t) hit = e; return hit; };
+
+  const card = film.cards.find((c) => t >= c.t && t < c.until);
+  $('card').style.display = card ? 'flex' : 'none';
+  if (card) {
+    const k = Math.min(ease((t - card.t) / 0.5), ease((card.until - t) / 0.35));
+    $('card').innerHTML = card.html;
+    $('card').style.opacity = String(card.t === 0 ? Math.min(1, ease((card.until - t) / 0.35)) : k);
+  }
+
+  const c = at(film.captions);
+  const fade = c ? ease((t - c.t) / 0.35) : 0;
+  $('head').style.opacity = String(fade);
+  $('step').textContent = c?.step ?? '';
+  $('title').textContent = c?.title ?? '';
+  $('sub').textContent = c?.sub ?? '';
+  $('title').style.transform = `translateY(${(1 - fade) * 8}px)`;
+
+  $('lines').innerHTML = film.lines.filter((l) => l.t <= t).map((l) => {
+    const k = ease((t - l.t) / 0.25);
+    let html = l.html;
+    if (l.typed) {
+      // The prompt is typed: its text arrives a character at a time.
+      const text = F.turn.prompt;
+      const n = Math.round(Math.min(1, (t - l.t) / l.typed) * text.length);
+      html = html.replace(esc(text), esc(text.slice(0, n)) + (n < text.length ? '▍' : ''));
+    }
+    return `<div class="${l.cls}" style="opacity:${k};transform:translateY(${(1 - k) * 6}px)">${html}</div>`;
+  }).join('');
+
+  const p = at(film.panes);
+  if (p) {
+    let rows = F.pane[p.name].split('\n');
+    if (p.reveal) {
+      const { first, last } = revealed(F.pane[p.name]);
+      const shown = first + Math.floor((t - p.t) / p.reveal.each) + 1;
+      const blank = '\x1b[2m│\x1b[22m' + ' '.repeat(plain(rows[first]).length - 2) + '\x1b[2m│\x1b[22m';
+      rows = rows.map((r, i) => (i >= shown && i < last ? blank : r));
+    }
+    $('frame').innerHTML = rows.map(ansi).join('\n');
+  } else $('frame').innerHTML = '';
+
+  const s = film.shots.find((x) => t >= x.t && t < x.until);
+  $('shot').style.visibility = s ? 'visible' : 'hidden';
+  // The picture takes the top of the session; its lines keep to what is left.
+  const room = s ? Math.min(ease((t - s.t) / 0.4), ease((s.until - t) / 0.3)) : 0;
+  $('story').style.top = `${31 + room * ($('shot').offsetHeight + 18)}px`;
+  // The session fills from the top; once full, its newest line is the one kept in sight.
+  const over = Math.max(0, $('lines').offsetHeight - $('story').clientHeight);
+  $('lines').style.transform = `translateY(${-over}px)`;
+  $('story').className = over > 0 ? 'full' : '';
+  if (s) {
+    const k = room;
+    $('shot').style.opacity = String(k);
+    $('shot').style.transform = `translateY(${(1 - k) * -10}px)`;
+    $('shot').querySelector('span').textContent = s.label;
+  }
+};
+</script>

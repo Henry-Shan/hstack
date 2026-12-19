@@ -4,25 +4,11 @@
 
 A Claude Code plugin that runs your repo's own lint, types and tests at the end of every turn, sends failures back to Claude to fix, and shows the proof in a live pane beside the conversation.
 
-```
-hstack                                            failing
-─────────────────────────────────────────────────────────
-1: ● Context 2 instruction files
-2: ● Checks  3 checks passed                          12s
-3: ● Verify  1 of 1 journey failed                   0.2s
-             ui ✓  api ✓  data ✗
-╭───────────────────────────────────────────────────────╮
-│   1  go to /                                          │
-│   2  fill "Name"                                      │
-│   3  click "Save"                                     │
-│   4  see name                                         │
-│   5  POST /api/items → 201                            │
-│ ✗ 6  /api/items/1 is stored                           │
-│      Expected: 200 · Received: 404                    │
-╰───────────────────────────────────────────────────────╯
-```
+[![hstack catching a save that reached the screen and the API but was never stored](docs/demo.gif)](docs/demo.mp4)
 
-The screen showed the item. The API answered 201. Nothing was saved. hstack caught it, and Claude went back to fix it.
+Claude said "done" with a broken test. hstack ran the checks and sent it back. Then the browser showed the item, the API answered 201, and nothing was saved. hstack caught that too.
+
+<sub>The agent's side of the demo is scripted so it plays the same every time; everything hstack says and draws is its real output. [How it is made](demo/video/README.md).</sub>
 
 ## Quick start
 
@@ -34,7 +20,7 @@ Then type `/hstack` in any Claude Code session. That's it — no config.
 
 Or just tell Claude: *"install hstack from github.com/Henry-Shan/hstack"*.
 
-Want to watch it first? This runs a 30-second demo in a throwaway repo:
+Want to try it first? This runs a live 30-second demo in a throwaway repo:
 
 ```
 git clone https://github.com/Henry-Shan/hstack && bash hstack/demo.sh
